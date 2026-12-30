@@ -1,0 +1,597 @@
+namespace node.filedrop
+
+priv fn println(s: str) -> () needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let b = std.bytes.of_str(line)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+priv fn close_poller(mut p: std.sys.Poller) -> () needs { std.sys.Poll } {
+    let _ = try std.sys.Poll.close(mut p)
+}
+
+priv fn hex_bytes(raw: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for b in raw {
+        let hi = (b >> 4u8).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? ""
+}
+
+/// 20-byte Sliding-Window Selective Bitmap ACK:
+///   [0..2]   "FW" (Fibrin Window Ack)
+///   [2..4]   reserved
+///   [4..8]   base_block (u32 BE — every block < base_block is done & verified)
+///   [8..16]  window_bitmap (u64 BE — bit k = 1 means block (base_block + k) is done)
+///   [16..20] math_recovered_blocks (u32 BE — telemetry)
+priv fn send_win_ack(fd: std.os.Fd, dst: std.sys.SocketAddr, base_block: u32, bitmap: u64, math_saves: u32) -> () needs { std.sys.Net } fails { std.sys.IoError } {
+    let pkt = [0u8; 20]
+    pkt[0u64] = 70u8 // 'F'
+    pkt[1u64] = 87u8 // 'W'
+    pkt[2u64] = 0u8
+    pkt[3u64] = 0u8
+    pkt[4u64] = ((base_block >> 24u32) & 255u32).to_u8()
+    pkt[5u64] = ((base_block >> 16u32) & 255u32).to_u8()
+    pkt[6u64] = ((base_block >> 8u32) & 255u32).to_u8()
+    pkt[7u64] = (base_block & 255u32).to_u8()
+    for i in 0u64..8u64 {
+        let shift = 56u64 - i * 8u64
+        pkt[8u64 + i] = ((bitmap >> shift) & 255u64).to_u8()
+    }
+    pkt[16u64] = ((math_saves >> 24u32) & 255u32).to_u8()
+    pkt[17u64] = ((math_saves >> 16u32) & 255u32).to_u8()
+    pkt[18u64] = ((math_saves >> 8u32) & 255u32).to_u8()
+    pkt[19u64] = (math_saves & 255u32).to_u8()
+    let _ = std.sys.Net.send_to(fd, dst, pkt[0u64..20u64])?
+}
+
+@derive(Copy)
+priv struct WinAck {
+    base_block: u32,
+    bitmap: u64,
+    math_saves: u32,
+}
+
+priv fn parse_win_ack(raw: [u8]) -> Option<WinAck> {
+    if raw.len() != 20u64 || raw[0u64] != 70u8 || raw[1u64] != 87u8 { return .None }
+    let base_block: u32 = (raw[4u64].to_u32() << 24u32)
+        | (raw[5u64].to_u32() << 16u32)
+        | (raw[6u64].to_u32() << 8u32)
+        | raw[7u64].to_u32()
+    let bitmap: u64 = 0u64
+    for i in 0u64..8u64 {
+        bitmap = (bitmap << 8u64) | raw[8u64 + i].to_u64()
+    }
+    let math_saves: u32 = (raw[16u64].to_u32() << 24u32)
+        | (raw[17u64].to_u32() << 16u32)
+        | (raw[18u64].to_u32() << 8u32)
+        | raw[19u64].to_u32()
+    .Some(WinAck { base_block, bitmap, math_saves })
+}
+
+/// Check if `bid` is already ACKed given `(base_block, bitmap)`.
+priv fn is_block_acked(bid: u32, base_block: u32, bitmap: u64) -> bool {
+    if bid < base_block { return true }
+    let off = (bid - base_block).to_u64()
+    if off >= 64u64 { return false }
+    (bitmap & (1u64 << off)) != 0u64
+}
+
+/// Fibrin Encrypted Adaptive-FEC File Receiver.
+/// Reads the 8-byte per-session CSPRNG salt from the first incoming "FB" frame,
+/// derives a unique per-session `linear` AES-256-GCM key, and slides a 64-block
+/// (384 KB) ring buffer across the transfer while rebuilding lost shards via GF(256).
+priv fn run_recv(port: u16, phrase: str, out_path: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, crypto.Crypto } fails { std.sys.IoError, crypto.Error } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(port))?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+
+    println("[fibrin-recv] listening on UDP 0.0.0.0:$port (per-session CSPRNG salt, out='$out_path')")
+
+    let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let rx = std.bytes.Bytes.with_capacity(1200u64)
+    let session_salt = [0u8; 8]
+    let first_addr: Option<std.sys.SocketAddr> = .None
+    let have_first = false
+
+    // Phase 1: wait for the first valid "FB" frame to lock the transfer's 8-byte CSPRNG salt
+    while !have_first {
+        events.clear()
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(50000000u64))?
+        if n == 0u64 { continue }
+        rx.clear()
+        let r_dg = try std.sys.Net.recv_from(fd, mut rx, 1200u64)
+        let .Ok(dg) = r_dg else { continue }
+        if proto.filedrop.peek_session_salt(rx.view_of(), mut session_salt[0u64..8u64]) {
+            first_addr = .Some(dg.addr)
+            have_first = true
+        }
+    }
+
+    // Derive unique per-session key from passphrase + per-session CSPRNG salt; wipe on exit!
+    let key = proto.shield.derive_session_key(phrase, "fibrin-drop-v1:", session_salt[0u64..8u64], proto.filedrop.PBKDF2_ITERS)?
+    defer crypto.aes_gcm.Key.wipe(move key)
+    let salt_hex = hex_bytes(session_salt[0u64..8u64])
+
+    // 64-slot ring buffer (64 x 6144B = 384 KB fixed RAM)
+    let win_slots: u64 = 64u64
+    let ring_bufs = Vec.filled<u8>(win_slots * 6144u64, 0u8)
+    let ring_present = Vec.filled<bool>(win_slots * 6u64, false)
+    let ring_done = Vec.filled<bool>(win_slots, false)
+    let ring_bid = Vec.filled<u32>(win_slots, 4294967295u32)
+
+    let out_file = Vec.new<u8>()
+    let total_bytes: u32 = 0u32
+    let total_blocks: u32 = 0u32
+    let base_block: u32 = 0u32
+    let win_bitmap: u64 = 0u64
+    let math_saves: u32 = 0u32
+    let total_rx_shards: u64 = 0u64
+    let gcm_rejected: u64 = 0u64
+    let sender_addr: Option<std.sys.SocketAddr> = first_addr
+    let t_first_ns: u64 = 0u64
+    let last_ack_ns: u64 = 0u64
+    let shard_tmp = [0u8; 1024]
+
+    let use_buffered_first = true
+    let idle_ticks: u64 = 0u64
+    while true {
+        let cur_addr: Option<std.sys.SocketAddr> = sender_addr
+        if use_buffered_first {
+            use_buffered_first = false
+        } else {
+            events.clear()
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(50000000u64))?
+            if n == 0u64 {
+                if total_blocks > 0u32 {
+                    idle_ticks = idle_ticks + 1u64
+                    if idle_ticks >= 300u64 { break }
+                    if sender_addr is .Some(sa) {
+                        send_win_ack(fd, sa, base_block, win_bitmap, math_saves)?
+                    }
+                }
+                continue
+            }
+            idle_ticks = 0u64
+            rx.clear()
+            let r_dg = try std.sys.Net.recv_from(fd, mut rx, 1200u64)
+            let .Ok(dg) = r_dg else { continue }
+            sender_addr = .Some(dg.addr)
+            cur_addr = .Some(dg.addr)
+        }
+
+        let buf = rx.view_of()
+
+        // Sync probe "FP" -> reply immediately with current sliding-window ACK
+        if buf.len() == 2u64 && buf[0u64] == 70u8 && buf[1u64] == 80u8 {
+            if total_blocks > 0u32 {
+                if cur_addr is .Some(sa) {
+                    send_win_ack(fd, sa, base_block, win_bitmap, math_saves)?
+                }
+            }
+            continue
+        }
+
+        let r_hdr = try proto.filedrop.open_file_shard(key, session_salt[0u64..8u64], 0u8, buf, mut shard_tmp[0u64..1024u64])
+        let .Ok(hdr) = r_hdr else {
+            gcm_rejected = gcm_rejected + 1u64
+            continue
+        }
+        total_rx_shards = total_rx_shards + 1u64
+        if t_first_ns == 0u64 { t_first_ns = std.perf.now_ns() }
+
+        if total_bytes == 0u32 && hdr.total_bytes > 0u32 {
+            total_bytes = hdr.total_bytes
+            total_blocks = (total_bytes + 4095u32) / 4096u32
+            out_file.reserve(total_bytes.to_u64())
+            println("[fibrin-recv] incoming transfer: ${total_bytes} bytes ($total_blocks blocks, session_salt=$salt_hex)")
+        }
+
+        let bid = hdr.block_id
+        let si = hdr.shard_idx.to_u64()
+        if si >= 6u64 || bid < base_block || bid >= base_block + 64u32 || bid >= total_blocks {
+            continue
+        }
+
+        let slot = (bid.to_u64()) % win_slots
+        let base_p = slot * 6u64
+        if ring_bid[slot] != bid {
+            ring_bid[slot] = bid
+            ring_done[slot] = false
+            for k in 0u64..6u64 { ring_present[base_p + k] = false }
+        }
+        if ring_done[slot] { continue }
+
+        if !ring_present[base_p + si] {
+            let base_b = slot * 6144u64 + si * 1024u64
+            for i in 0u64..1024u64 {
+                ring_bufs[base_b + i] = shard_tmp[i]
+            }
+            ring_present[base_p + si] = true
+
+            let count: u64 = 0u64
+            for k in 0u64..6u64 {
+                if ring_present[base_p + k] { count = count + 1u64 }
+            }
+            if count >= 4u64 {
+                let missing_data = !(ring_present[base_p] && ring_present[base_p + 1u64] && ring_present[base_p + 2u64] && ring_present[base_p + 3u64])
+                let b_off = slot * 6144u64
+                if proto.filedrop.recover_block_1k(mut ring_bufs.items.slice_mut(b_off, b_off + 6144u64), mut ring_present.items.slice_mut(base_p, base_p + 6u64)) {
+                    ring_done[slot] = true
+                    if missing_data {
+                        math_saves = math_saves + 1u32
+                    }
+                    let rel = (bid - base_block).to_u64()
+                    win_bitmap = win_bitmap | (1u64 << rel)
+
+                    while base_block < total_blocks && (win_bitmap & 1u64) != 0u64 {
+                        let s_done = (base_block.to_u64()) % win_slots
+                        let s_off = s_done * 6144u64
+                        let remaining = total_bytes.to_u64() - out_file.len()
+                        let take = if remaining < 4096u64 { remaining } else { 4096u64 }
+                        for i in 0u64..take {
+                            out_file.push(ring_bufs[s_off + i])
+                        }
+                        ring_done[s_done] = false
+                        ring_bid[s_done] = 4294967295u32
+                        base_block = base_block + 1u32
+                        win_bitmap = win_bitmap >> 1u64
+                    }
+
+                    let now = std.perf.now_ns()
+                    if base_block == total_blocks || (now - last_ack_ns) >= 20000000u64 {
+                        last_ack_ns = now
+                        if cur_addr is .Some(sa) {
+                            send_win_ack(fd, sa, base_block, win_bitmap, math_saves)?
+                        }
+                    }
+                    if base_block == total_blocks {
+                        if cur_addr is .Some(sa) {
+                            for _ in 0u64..5u64 {
+                                send_win_ack(fd, sa, base_block, win_bitmap, math_saves)?
+                            }
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    let dt_ms = if t_first_ns > 0u64 { (std.perf.now_ns() - t_first_ns) / 1000000u64 } else { 0u64 }
+    let digest = std.crypto.sha256(out_file.view_of())
+    let hex_dig = hex_bytes(digest[0u64..32u64])
+    std.sys.Fs.write(out_path, out_file)?
+    let kbps = if dt_ms > 0u64 { (total_bytes.to_u64() * 1000u64) / (dt_ms * 1024u64) } else { 0u64 }
+    println("[fibrin-recv] COMPLETE! wrote=${total_bytes}B ($base_block/$total_blocks blocks) in ${dt_ms}ms (${kbps}KB/s) math_saves=$math_saves rx_shards=$total_rx_shards gcm_rejected=$gcm_rejected")
+    println("[fibrin-recv] file_sha256=$hex_dig")
+}
+
+/// Check if at least 3 higher blocks past `bid` are already ACKed in the sliding window.
+/// Used for Bitmap Fast-Repair: detects a dropped block in ~40ms without waiting for RTO.
+priv fn has_later_acks(bid: u32, base_block: u32, bitmap: u64) -> bool {
+    if bid < base_block { return false }
+    let off = (bid - base_block).to_u64()
+    if off >= 60u64 { return false }
+    let shifted = bitmap >> (off + 1u64)
+    let count: u64 = 0u64
+    let m = shifted
+    while m != 0u64 {
+        if (m & 1u64) != 0u64 { count = count + 1u64 }
+        if count >= 3u64 { return true }
+        m = m >> 1u64
+    }
+    false
+}
+
+/// Fibrin Encrypted Adaptive-FEC Pipelined File Sender.
+/// - Fresh 64-bit OS CSPRNG `session_salt` per transfer -> unique AES-256-GCM key + nonce every run
+/// - Starts in 4+0 mode (zero parity overhead on clean links)
+/// - Type-II Incremental Redundancy: on Fast-Repair (~40ms) or RTO, sends ONLY the 2 GF(256)
+///   parity shards (4 & 5) first — healing any 1-2 lost data shards mathematically
+/// - Auto-steps parity 4+0 -> 4+1 -> 4+2 when real loss rises, and back down when clean
+/// - Deadline token-bucket pacing + full non-blocking ACK drain + 56-block sliding window
+priv fn run_send(dst: std.sys.SocketAddr, phrase: str, in_path: str, rate_mbps: u64) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Fs, std.sys.Random, crypto.Crypto } fails { std.sys.IoError, std.os.Errno, crypto.Error } {
+    // Generate fresh 64-bit OS CSPRNG session salt so key & nonce are NEVER reused!
+    let rand_salt = std.sys.Random.bytes(8u64)?
+    let session_salt = [0u8; 8]
+    for i in 0u64..8u64 {
+        session_salt[i] = rand_salt[i]
+    }
+    let salt_hex = hex_bytes(session_salt[0u64..8u64])
+
+    let key = proto.shield.derive_session_key(phrase, "fibrin-drop-v1:", session_salt[0u64..8u64], proto.filedrop.PBKDF2_ITERS)?
+    defer crypto.aes_gcm.Key.wipe(move key)
+
+    let file_data = std.sys.Fs.read(in_path)?
+    let total_bytes = file_data.len().to_u32()
+    let total_blocks = (total_bytes + 4095u32) / 4096u32
+    let digest = std.crypto.sha256(file_data.view_of())
+    let hex_dig = hex_bytes(digest[0u64..32u64])
+
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0u16))?
+    defer std.sys.Net.close_quiet(move fd)
+
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0u64 }, std.sys.Interest.of(.Readable))?
+
+    let max_kbps: u64 = (if rate_mbps == 0u64 { 20u64 } else { rate_mbps }) * 1000u64
+    let cur_kbps: u64 = if max_kbps > 12000u64 { 12000u64 } else { max_kbps }
+    let parity_count: u64 = 0u64
+
+    println("[fibrin-send] sending $in_path (${total_bytes}B, $total_blocks blocks, session_salt=$salt_hex) -> ${dst.text()} (Adaptive FEC 4+0..2, start=${cur_kbps / 1000u64}Mbps, max=${max_kbps / 1000u64}Mbps)")
+    println("[fibrin-send] file_sha256=$hex_dig")
+
+    let t_start = std.perf.now_ns()
+    let base_block: u32 = 0u32
+    let win_bitmap: u64 = 0u64
+    let remote_math_saves: u32 = 0u32
+    let frames_sent: u64 = 0u64
+    let fast_repairs: u64 = 0u64
+    let rto_resends: u64 = 0u64
+    let rounds: u64 = 0u64
+    let last_log_blocks: u32 = 0u32
+
+    let eval_sent: u64 = 0u64
+    let eval_repairs: u64 = 0u64
+    let clean_epochs: u64 = 0u64
+    let last_eval_base: u32 = 0u32
+    let last_backoff_ns: u64 = 0u64
+
+    let blk4k = [0u8; 4096]
+    let p0 = [0u8; 1024]
+    let p1 = [0u8; 1024]
+    let events = Vec.with_capacity<std.sys.PollEvent>(16u64)
+    let rx = std.bytes.Bytes.with_capacity(64u64)
+    let probe = [70u8, 80u8] // "FP"
+
+    let slot_last_tx = Vec.filled<u64>(64u64, 0u64)
+    let slot_last_bid = Vec.filled<u32>(64u64, 4294967295u32)
+    let slot_tries = Vec.filled<u8>(64u64, 0u8)
+    let rto_ns: u64 = 450000000u64
+    let next_tx_ns: u64 = std.perf.now_ns()
+
+    while base_block < total_blocks && rounds < 40000u64 {
+        rounds = rounds + 1u64
+        let win_end = if base_block + 56u32 < total_blocks { base_block + 56u32 } else { total_blocks }
+        let sent_any = false
+        let now = std.perf.now_ns()
+
+        let bid = base_block
+        while bid < win_end && base_block < total_blocks {
+            if is_block_acked(bid, base_block, win_bitmap) {
+                bid = bid + 1u32
+                continue
+            }
+            let sl = (bid.to_u64()) % 64u64
+            let is_new = slot_last_bid[sl] != bid
+            let send_mode: u8 = 0u8
+
+            if is_new {
+                send_mode = 1u8
+            } else {
+                let age = if now > slot_last_tx[sl] { now - slot_last_tx[sl] } else { 0u64 }
+                let fast_ok = slot_tries[sl] == 1u8 && age >= 40000000u64 && has_later_acks(bid, base_block, win_bitmap)
+                let rto_ok = age >= rto_ns
+                if fast_ok || rto_ok {
+                    if slot_tries[sl] == 1u8 {
+                        send_mode = 2u8
+                        if fast_ok { fast_repairs = fast_repairs + 1u64 } else { rto_resends = rto_resends + 1u64 }
+                    } else {
+                        send_mode = 3u8
+                        rto_resends = rto_resends + 1u64
+                    }
+                    eval_repairs = eval_repairs + 1u64
+                }
+            }
+
+            if send_mode == 0u8 {
+                bid = bid + 1u32
+                continue
+            }
+
+            sent_any = true
+            slot_last_bid[sl] = bid
+            slot_last_tx[sl] = now
+
+            let base_off = bid.to_u64() * 4096u64
+            for i in 0u64..4096u64 {
+                let idx = base_off + i
+                blk4k[i] = if idx < file_data.len() { file_data[idx] } else { 0u8 }
+            }
+
+            let shards_sent: u64 = 0u64
+            if send_mode == 1u8 {
+                eval_sent = eval_sent + 1u64
+                let eff_parity = if bid + 4u32 >= total_blocks { 2u64 } else { parity_count }
+                for s in 0u64..4u64 {
+                    let off = s * 1024u64
+                    let f = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, s.to_u8(), total_bytes, blk4k[off..(off + 1024u64)])?
+                    let _ = std.sys.Net.send_to(fd, dst, f.view_of())?
+                    shards_sent = shards_sent + 1u64
+                }
+                if eff_parity > 0u64 {
+                    proto.filedrop.encode_parity_1k(blk4k[0u64..4096u64], mut p0[0u64..1024u64], mut p1[0u64..1024u64])
+                    let fp0 = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, 4u8, total_bytes, p0[0u64..1024u64])?
+                    let _ = std.sys.Net.send_to(fd, dst, fp0.view_of())?
+                    shards_sent = shards_sent + 1u64
+                    if eff_parity >= 2u64 {
+                        let fp1 = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, 5u8, total_bytes, p1[0u64..1024u64])?
+                        let _ = std.sys.Net.send_to(fd, dst, fp1.view_of())?
+                        shards_sent = shards_sent + 1u64
+                    }
+                }
+                slot_tries[sl] = if eff_parity >= 2u64 { 2u8 } else { 1u8 }
+            } else if send_mode == 2u8 {
+                proto.filedrop.encode_parity_1k(blk4k[0u64..4096u64], mut p0[0u64..1024u64], mut p1[0u64..1024u64])
+                let fp0 = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, 4u8, total_bytes, p0[0u64..1024u64])?
+                let _ = std.sys.Net.send_to(fd, dst, fp0.view_of())?
+                let fp1 = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, 5u8, total_bytes, p1[0u64..1024u64])?
+                let _ = std.sys.Net.send_to(fd, dst, fp1.view_of())?
+                shards_sent = 2u64
+                slot_tries[sl] = 2u8
+            } else {
+                proto.filedrop.encode_parity_1k(blk4k[0u64..4096u64], mut p0[0u64..1024u64], mut p1[0u64..1024u64])
+                for s in 0u64..4u64 {
+                    let off = s * 1024u64
+                    let f = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, s.to_u8(), total_bytes, blk4k[off..(off + 1024u64)])?
+                    let _ = std.sys.Net.send_to(fd, dst, f.view_of())?
+                }
+                let fp0 = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, 4u8, total_bytes, p0[0u64..1024u64])?
+                let _ = std.sys.Net.send_to(fd, dst, fp0.view_of())?
+                let fp1 = proto.filedrop.seal_file_shard(key, session_salt[0u64..8u64], 0u8, bid, 5u8, total_bytes, p1[0u64..1024u64])?
+                let _ = std.sys.Net.send_to(fd, dst, fp1.view_of())?
+                shards_sent = 6u64
+                slot_tries[sl] = 3u8
+            }
+            frames_sent = frames_sent + shards_sent
+
+            // Token-bucket pacing for 1060B frames (8480 wire bits/shard)
+            let wire_bits = shards_sent * 8480u64
+            let delta_ns = (wire_bits * 1000000u64) / cur_kbps
+            let t_now = std.perf.now_ns()
+            if next_tx_ns < t_now { next_tx_ns = t_now }
+            next_tx_ns = next_tx_ns + delta_ns
+
+            while base_block < total_blocks {
+                let cur_t = std.perf.now_ns()
+                let rem_ns = if cur_t < next_tx_ns { next_tx_ns - cur_t } else { 0u64 }
+                events.clear()
+                let n = std.sys.Poll.wait(mut poller, mut events, .Some(rem_ns))?
+                if n == 0u64 { break }
+                while true {
+                    rx.clear()
+                    let r_dg = try std.sys.Net.recv_from(fd, mut rx, 64u64)
+                    if r_dg is .Ok(_) {
+                        if parse_win_ack(rx.view_of()) is .Some(ack) {
+                            if ack.base_block > base_block {
+                                base_block = ack.base_block
+                                win_bitmap = ack.bitmap
+                            } else if ack.base_block == base_block {
+                                win_bitmap = win_bitmap | ack.bitmap
+                            }
+                            if ack.math_saves > remote_math_saves { remote_math_saves = ack.math_saves }
+                        }
+                    } else {
+                        break
+                    }
+                    events.clear()
+                    let more = std.sys.Poll.wait(mut poller, mut events, .Some(0u64))?
+                    if more == 0u64 { break }
+                }
+                if std.perf.now_ns() >= next_tx_ns { break }
+            }
+
+            win_end = if base_block + 56u32 < total_blocks { base_block + 56u32 } else { total_blocks }
+            now = std.perf.now_ns()
+            if bid < base_block { bid = base_block } else { bid = bid + 1u32 }
+
+            if base_block >= last_eval_base + 32u32 || eval_sent >= 48u64 {
+                let denom = if eval_sent > 0u64 { eval_sent } else { 1u64 }
+                if eval_repairs == 0u64 {
+                    clean_epochs = clean_epochs + 1u64
+                    cur_kbps = cur_kbps + 1000u64
+                    if cur_kbps > max_kbps { cur_kbps = max_kbps }
+                    if clean_epochs >= 2u64 && parity_count > 0u64 {
+                        parity_count = parity_count - 1u64
+                        clean_epochs = 0u64
+                    }
+                } else {
+                    clean_epochs = 0u64
+                    let loss_pct = (eval_repairs * 100u64) / denom
+                    if loss_pct <= 2u64 {
+                        if now > last_backoff_ns + 250000000u64 {
+                            cur_kbps = (cur_kbps * 95u64) / 100u64
+                            if cur_kbps < 3000u64 { cur_kbps = 3000u64 }
+                            last_backoff_ns = now
+                        }
+                    } else if loss_pct <= 8u64 {
+                        if parity_count < 1u64 { parity_count = 1u64 }
+                        if now > last_backoff_ns + 250000000u64 {
+                            cur_kbps = (cur_kbps * 88u64) / 100u64
+                            if cur_kbps < 2500u64 { cur_kbps = 2500u64 }
+                            last_backoff_ns = now
+                        }
+                    } else {
+                        parity_count = 2u64
+                        if now > last_backoff_ns + 250000000u64 {
+                            cur_kbps = (cur_kbps * 78u64) / 100u64
+                            if cur_kbps < 1500u64 { cur_kbps = 1500u64 }
+                            last_backoff_ns = now
+                        }
+                    }
+                }
+                last_eval_base = base_block
+                eval_sent = 0u64
+                eval_repairs = 0u64
+            }
+
+            if base_block >= last_log_blocks + 256u32 && base_block < total_blocks {
+                last_log_blocks = base_block
+                let pct = (base_block.to_u64() * 100u64) / total_blocks.to_u64()
+                println("[fibrin-send] progress: $base_block/$total_blocks blocks ($pct%) | fec=4+$parity_count | rate=${cur_kbps / 1000u64}.${(cur_kbps % 1000u64) / 100u64}Mbps | math_saves=$remote_math_saves fast_repairs=$fast_repairs")
+            }
+        }
+
+        if !sent_any && base_block < total_blocks {
+            let _ = std.sys.Net.send_to(fd, dst, probe[0u64..2u64])?
+            events.clear()
+            let n = std.sys.Poll.wait(mut poller, mut events, .Some(15000000u64))?
+            if n > 0u64 {
+                while true {
+                    rx.clear()
+                    let r_dg = try std.sys.Net.recv_from(fd, mut rx, 64u64)
+                    if r_dg is .Ok(_) {
+                        if parse_win_ack(rx.view_of()) is .Some(ack) {
+                            if ack.base_block > base_block {
+                                base_block = ack.base_block
+                                win_bitmap = ack.bitmap
+                            } else if ack.base_block == base_block {
+                                win_bitmap = win_bitmap | ack.bitmap
+                            }
+                            if ack.math_saves > remote_math_saves { remote_math_saves = ack.math_saves }
+                        }
+                    } else {
+                        break
+                    }
+                    events.clear()
+                    let more = std.sys.Poll.wait(mut poller, mut events, .Some(0u64))?
+                    if more == 0u64 { break }
+                }
+            }
+        }
+    }
+
+    let total_ms = (std.perf.now_ns() - t_start) / 1000000u64
+    let kbps = if total_ms > 0u64 { (total_bytes.to_u64() * 1000u64) / (total_ms * 1024u64) } else { 0u64 }
+    let mbps_x10 = if total_ms > 0u64 { (total_bytes.to_u64() * 8u64 * 10u64) / (total_ms * 1000u64) } else { 0u64 }
+    println("[fibrin-send] DONE! file=${total_bytes}B blocks=$base_block/$total_blocks total_ms=$total_ms throughput=${kbps}KB/s (${mbps_x10 / 10u64}.${mbps_x10 % 10u64} Mbps) fec_end=4+$parity_count math_saves=$remote_math_saves fast_repairs=$fast_repairs rto_resends=$rto_resends frames_sent=$frames_sent")
+}
+
+pub fn main() -> () needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, crypto.Error, std.Malformed, std.Overflow } {
+    provide { crypto.Unaudited } {
+        let args = std.os.args()
+        if args.len() < 4u64 {
+            println("usage:")
+            println("  fibrin-drop recv <PORT> <PASSPHRASE> <OUT_FILE>")
+            println("  fibrin-drop send <IP:PORT> <PASSPHRASE> <IN_FILE> [RATE_MBPS]")
+            return
+        }
+        if args[0u64] == "recv" {
+            let port = std.num.parse_u64(args[1u64])?.to_u16()
+            run_recv(port, args[2u64], args[3u64])?
+        } else if args[0u64] == "send" {
+            let dst = std.sys.SocketAddr.parse(args[1u64])?
+            let rate = if args.len() >= 5u64 { std.num.parse_u64(args[4u64])? } else { 25u64 }
+            run_send(dst, args[2u64], args[3u64], rate)?
+        }
+    }
+}

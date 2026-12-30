@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Vein FileDrop vs Linux Kernel TCP &amp; Blood v0.0.26 Limit-Finder Scorecard</title>
+<style>
+  :root { --radius: 10px; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    color: var(--foreground, #e5e7eb);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  @media (max-width: 600px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .kpi {
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+  }
+  .kpi-label { font-size: 10.5px; color: var(--muted-foreground, #a1a1aa); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 3px; }
+  .kpi-val { font-size: 16px; font-weight: 800; display: flex; align-items: center; gap: 6px; }
+  .kpi-sub { font-size: 11px; color: var(--muted-foreground, #a1a1aa); font-family: var(--font-mono, monospace); margin-top: 2px; }
+
+  .badge {
+    display: inline-block; font-size: 9.5px; font-weight: 700; padding: 1px 6px;
+    border-radius: 999px; text-transform: uppercase; letter-spacing: 0.04em;
+    white-space: nowrap;
+  }
+  .b-ok { background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent); color: var(--success, #22c55e); }
+  .b-info { background: color-mix(in srgb, var(--info, #3b82f6) 18%, transparent); color: var(--info, #3b82f6); }
+  .b-warn { background: color-mix(in srgb, var(--warning, #f59e0b) 18%, transparent); color: var(--warning, #f59e0b); }
+  .b-bad { background: color-mix(in srgb, var(--destructive, #ef4444) 18%, transparent); color: var(--destructive, #ef4444); }
+
+  .panel {
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius);
+    padding: 16px;
+  }
+  .panel-head {
+    display: flex; justify-content: space-between; align-items: flex-start;
+    gap: 10px; flex-wrap: wrap; margin-bottom: 12px;
+  }
+  .panel-title { font-size: 14px; font-weight: 700; }
+  .panel-sub { font-size: 11.5px; color: var(--muted-foreground, #a1a1aa); }
+
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 620px) { .two-col { grid-template-columns: 1fr; } }
+
+  .bar-stack { display: flex; flex-direction: column; gap: 10px; }
+  .bar-item { display: flex; flex-direction: column; gap: 4px; }
+  .bar-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; flex-wrap: wrap; }
+  .bar-top span:last-child { font-family: var(--font-mono, monospace); }
+  .bar-track { height: 15px; background: var(--code-background, #09090b); border: 1px solid var(--border, #27272a); border-radius: 6px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 5px; }
+
+  .sha-box {
+    margin-top: 10px; padding: 8px 10px; border-radius: 7px;
+    background: var(--code-background, #09090b); border: 1px solid var(--border, #27272a);
+    font-family: var(--font-mono, monospace); font-size: 10.5px;
+    color: var(--muted-foreground, #a1a1aa);
+    display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .sha-box strong { color: var(--success, #22c55e); }
+
+  .table-wrap { overflow-x: auto; border: 1px solid var(--border, #27272a); border-radius: 8px; }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { padding: 7px 9px; border-bottom: 1px solid var(--border, #27272a); text-align: left; }
+  th {
+    background: var(--secondary, #27272a); color: var(--muted-foreground, #a1a1aa);
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.03em;
+  }
+  td.mono { font-family: var(--font-mono, monospace); font-size: 11px; }
+  tr:last-child td { border-bottom: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- KPI Strip -->
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">vs Linux Kernel TCP</div>
+      <div class="kpi-val">6.8x <span class="badge b-ok">FASTER</span></div>
+      <div class="kpi-sub">205ms encrypted vs 1,389ms</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">1M-State BFS Proof</div>
+      <div class="kpi-val">0.92 s <span class="badge b-ok">PROVED</span></div>
+      <div class="kpi-sub">1,048,576 states (1.13M/s)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Linux 6.18 io_uring</div>
+      <div class="kpi-val">LIVE <span class="badge b-ok">PASSED</span></div>
+      <div class="kpi-sub">linear Uring SQE/CQE ok</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Real Walls Found</div>
+      <div class="kpi-val">2 Limits <span class="badge b-bad">HONEST</span></div>
+      <div class="kpi-sub">OpenSSL C-shim + musl</div>
+    </div>
+  </div>
+
+  <!-- Row 1: FileDrop vs Linux TCP + 1M-State Verify Scaling -->
+  <div class="two-col">
+    <div class="panel">
+      <div class="panel-head" style="margin-bottom:10px;">
+        <div>
+          <div class="panel-title">256 KB Real File Drop (15% Loss, 70ms RTT)</div>
+          <div class="panel-sub">Real Docker WAN (<code>tc netem delay 35ms loss 15%</code>)</div>
+        </div>
+      </div>
+      <div class="bar-stack">
+        <div class="bar-item">
+          <div class="bar-top">
+            <span>Blood vein-drop (AES-256-GCM + GF(256))</span>
+            <span style="color:var(--success,#22c55e)">205 ms | 1,248 KB/s</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%; background:var(--success,#22c55e);"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-top">
+            <span>Blood vein-drop (incl. Docker exec startup)</span>
+            <span style="color:var(--info,#3b82f6)">301 ms | 850 KB/s</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:68%; background:var(--info,#3b82f6);"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-top">
+            <span>Real Linux Kernel TCP (plaintext!)</span>
+            <span style="color:var(--warning,#f59e0b)">1,389 ms | 184 KB/s</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:15%; background:var(--warning,#f59e0b);"></div></div>
+        </div>
+      </div>
+      <div class="sha-box">
+        <span>SHA-256: 9d524552...7eebcd31</span>
+        <strong>EXACT MATCH | 22/64 blocks math-rebuilt</strong>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head" style="margin-bottom:10px;">
+        <div>
+          <div class="panel-title">pkg/verify Formal Proof Scaling</div>
+          <div class="panel-sub">Exhaustive BFS across 4-counter model + 3-peer symmetry fold</div>
+        </div>
+      </div>
+      <div class="bar-stack">
+        <div class="bar-item">
+          <div class="bar-top">
+            <span>10,000 states (36K edges)</span>
+            <span style="color:var(--success,#22c55e)">7 ms (1.43M states/s)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%; background:var(--success,#22c55e);"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-top">
+            <span>160,000 states (608K edges)</span>
+            <span style="color:var(--success,#22c55e)">120 ms (1.33M states/s)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:93%; background:var(--chart-2,#10b981);"></div></div>
+        </div>
+        <div class="bar-item">
+          <div class="bar-top">
+            <span>1,048,576 states (4.06M edges!)</span>
+            <span style="color:var(--info,#3b82f6)">924 ms (1.13M states/s)</span>
+          </div>
+          <div class="bar-track"><div class="bar-fill" style="width:79%; background:var(--info,#3b82f6);"></div></div>
+        </div>
+      </div>
+      <div class="sha-box">
+        <span>3-Peer Mesh Spec.fold(): 496 -&gt; 360 states</span>
+        <strong>1,778 transitions folded | 1,000 fuzz ok</strong>
+      </div>
+    </div>
+  </div>
+
+  <!-- Final Honest Limit-Finder Scorecard -->
+  <div class="panel">
+    <div class="panel-head" style="margin-bottom:10px;">
+      <div>
+        <div class="panel-title">Blood v0.0.26 Final Limit-Finder Scorecard (Everything We Pushed)</div>
+        <div class="panel-sub">Real empirical results from NixOS WSL (Linux 6.18, 32-core Zen 4) + Docker Desktop</div>
+      </div>
+      <span class="badge b-ok">9 PASSED | 2 REAL WALLS</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Stress Test</th>
+            <th>Result</th>
+            <th>Measured Outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>256 KB Encrypted File Drop vs Linux TCP (15% loss)</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">205ms (1.25 MB/s) vs TCP 1,389ms -> 6.8x faster, exact SHA-256</td>
+          </tr>
+          <tr>
+            <td>5-Container Real Linux iptables Symmetric CGNAT Punch</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">80.5ms Relay -&gt; 0.117ms Direct (687x), Birthday hit probe #15</td>
+          </tr>
+          <tr>
+            <td>1,048,576-State Exhaustive Formal BFS Model Check</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">Proved 1.05M states / 4.06M edges in 924ms (1.13M states/s)</td>
+          </tr>
+          <tr>
+            <td>3-Peer Mesh Symmetry Folding + 1,000-Case VM Fuzz</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">496 -&gt; 360 states (1,778 folded); 1,000 fuzz cases / 291 edges</td>
+          </tr>
+          <tr>
+            <td>Real Linux 6.18 io_uring (<code>linear std.sys.Uring</code>)</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">Live SQE timeout + CQE completion (user_data=4242, 5.1ms)</td>
+          </tr>
+          <tr>
+            <td>32-Core Parallelism (<code>PoolTasks.par_map</code>)</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">64,000,000 wire frames in 33ms (1.93 Billion frames/s)</td>
+          </tr>
+          <tr>
+            <td>Live Browser Wasm (Codec + Full AES-256-GCM + GF(256))</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">1.8 KB gz codec (6.1x faster than JS) | 16 KB gz full crypto+FEC</td>
+          </tr>
+          <tr>
+            <td>Compile-Time Linear Key Wipe, FD Leak &amp; <code>caps: []</code></td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">Blocked /etc/passwd + caught 29-socket leak before linking</td>
+          </tr>
+          <tr>
+            <td>Zero-Alloc Proof (<code>@budget(max_heap_allocs: 0)</code> + ASAN)</td>
+            <td><span class="badge b-ok">PASSED</span></td>
+            <td class="mono">0 hot-loop heap allocs proved; 1.6 MiB RSS (lower than C)</td>
+          </tr>
+          <tr>
+            <td><code>crypto.openssl</code> External C-Shim FFI on NixOS</td>
+            <td><span class="badge b-bad">HIT WALL</span></td>
+            <td class="mono">Sandbox blocks NixOS /nix/store headers &amp; withholds clang errors</td>
+          </tr>
+          <tr>
+            <td><code>x86_64-unknown-linux-musl</code> Static Cross-Build</td>
+            <td><span class="badge b-bad">HIT WALL</span></td>
+            <td class="mono">Needs external musl sysroot (libc.a/crt1.o) not bundled yet</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+</body>
+</html>

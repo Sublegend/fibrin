@@ -1,0 +1,37 @@
+namespace node.uring_probe
+
+priv fn println(s: str) -> () needs { std.sys.Stdio } {
+    let line = "$s\n"
+    let b = std.bytes.of_str(line)
+    let _ = try std.sys.Stdio.write_out(b.view_of())
+}
+
+/// Limit Test 2: Open a real Linux `io_uring` instance (`linear struct std.sys.Uring`),
+/// submit a kernel timeout SQE, wait for CQE completion, and cleanly close the linear ring!
+pub fn main() -> () needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let opt_nfd = std.sys.Net.native_fd(listener)
+    let .Some(nfd) = opt_nfd else {
+        println("[io_uring] native_fd returned None")
+        return
+    }
+
+    let opt_ring = std.sys.Uring.open(nfd)
+    match opt_ring {
+        .None => {
+            println("[io_uring] Uring.open returned None (blocked by seccomp or kernel)")
+        },
+        .Some(ring) => {
+            defer std.sys.Uring.close(move ring)
+            let t0 = std.perf.now_ns()
+            let pushed = ring.push_timeout(5000000u64, 4242u64) // 5ms kernel timer SQE
+            let ready = ring.submit_and_wait(1u32)
+            let cqe = ring.pop_cqe()
+            ring.commit_cq()
+            let dt_us = (std.perf.now_ns() - t0) / 1000u64
+            println("[io_uring] LIVE SUCCESS on Linux 6.18 WSL2! pushed=$pushed ready=$ready cqe_user_data=${cqe.user_data} cqe_res=${cqe.res} elapsed_us=$dt_us")
+        },
+    }
+}

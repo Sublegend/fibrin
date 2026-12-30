@@ -1,0 +1,703 @@
+namespace sim
+
+/// Router NAT behavior modes.
+@derive(Copy, Eq, Hash, Show)
+pub enum NatKind {
+    /// Endpoint-Independent Mapping (Cone/Easy NAT): one stable public port per local socket.
+    Easy,
+    /// Endpoint-Dependent Mapping (Symmetric/Hard NAT): allocates a fresh public port per destination.
+    Symmetric,
+}
+
+/// One mapping entry in a simulated NAT router's translation table.
+@derive(Copy, Eq, Show)
+pub struct NatBinding {
+    pub local: proto.Endpoint,
+    pub public: proto.Endpoint,
+    pub allowed_remote: Option<proto.Endpoint>, // None for Easy Cone once opened; Some(dst) for Symmetric
+}
+
+/// Simulated NAT Router sitting between a local Peer and the public Internet.
+pub struct NatRouter {
+    pub name: str,
+    pub kind: NatKind,
+    pub public_ip: u32,
+    pub base_port: u16,
+    pub port_span: u16,
+    pub rng_state: u64,
+    pub bindings: Vec<NatBinding>,
+    pub dropped_inbound: u64,
+}
+
+@overflow(wrap)
+priv fn next_rand(mut state: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    state
+}
+
+pub fn NatRouter.new(name: str, kind: NatKind, a: u8, b: u8, c: u8, d: u8, base_port: u16, port_span: u16, seed: u64) -> NatRouter {
+    let ep = proto.Endpoint.new(a, b, c, d, 0u16)
+    NatRouter {
+        name: name.clone(),
+        kind,
+        public_ip: ep.ip,
+        base_port,
+        port_span,
+        rng_state: seed,
+        bindings: Vec.new<NatBinding>(),
+        dropped_inbound: 0u64,
+    }
+}
+
+/// Translate an outbound packet from `local` headed to `dst`, creating a NAT pinhole.
+pub fn NatRouter.outbound(mut nat: NatRouter, local: proto.Endpoint, dst: proto.Endpoint) -> proto.Endpoint {
+    // Check existing binding
+    for b in nat.bindings {
+        if b.local == local {
+            match nat.kind {
+                NatKind.Easy => return b.public,
+                NatKind.Symmetric => {
+                    if b.allowed_remote == .Some(dst) {
+                        return b.public
+                    }
+                },
+            }
+        }
+    }
+    // Allocate a new public port
+    let pub_port = match nat.kind {
+        NatKind.Easy => nat.base_port,
+        NatKind.Symmetric => {
+            nat.rng_state = next_rand(mut nat.rng_state)
+            let span = if nat.port_span == 0u16 { 1u16 } else { nat.port_span }
+            let offset = ((nat.rng_state >> 16u64) % span.to_u64()).to_u16()
+            nat.base_port + offset
+        },
+    }
+    let pub_ep = proto.Endpoint { ip: nat.public_ip, port: pub_port }
+    let filter: Option<proto.Endpoint> = match nat.kind {
+        NatKind.Easy => .None,
+        NatKind.Symmetric => .Some(dst),
+    }
+    nat.bindings.push(NatBinding {
+        local,
+        public: pub_ep,
+        allowed_remote: filter,
+    })
+    pub_ep
+}
+
+/// Check if an inbound packet from `src` aimed at `pub_dst` passes the NAT firewall.
+pub fn NatRouter.inbound(mut nat: NatRouter, src: proto.Endpoint, pub_dst: proto.Endpoint) -> Option<proto.Endpoint> {
+    for b in nat.bindings {
+        if b.public == pub_dst {
+            match b.allowed_remote {
+                .None => return .Some(b.local),
+                .Some(expected_src) => {
+                    if expected_src == src {
+                        return .Some(b.local)
+                    }
+                },
+            }
+        }
+    }
+    nat.dropped_inbound = nat.dropped_inbound + 1u64
+    .None
+}
+
+/// Simulate IP roaming (e.g. Wi-Fi -> 5G): new public IP, empty NAT table!
+pub fn NatRouter.switch_network(mut nat: NatRouter, a: u8, b: u8, c: u8, d: u8, new_kind: NatKind, new_base_port: u16) {
+    let ep = proto.Endpoint.new(a, b, c, d, 0u16)
+    nat.public_ip = ep.ip
+    nat.kind = new_kind
+    nat.base_port = new_base_port
+    nat.bindings.clear()
+}
+
+/// A single visual event recorded for the interactive dashboard timeline.
+@derive(std.Json)
+pub struct TraceEvent {
+    pub tick_ms: u64,
+    pub from_node: str,
+    pub to_node: str,
+    pub via: str,
+    pub kind: str,
+    pub label: str,
+    pub status: str,
+    pub latency_ms: u64,
+    pub peer_a_mode: str,
+    pub peer_b_mode: str,
+    pub peer_a_gen: u64,
+    pub peer_b_gen: u64,
+    pub nat_a_bindings: u64,
+    pub nat_b_bindings: u64,
+    pub note: str,
+}
+
+@derive(std.Json)
+pub struct ScenarioSummary {
+    pub id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub nat_a_kind: str,
+    pub nat_b_kind: str,
+    pub relay_delivered: u64,
+    pub direct_delivered: u64,
+    pub nat_drops: u64,
+    pub cap_denials: u64,
+    pub probes_sent: u64,
+    pub upgraded_direct: bool,
+    pub avg_relay_ms: u64,
+    pub avg_direct_ms: u64,
+    pub events: Vec<TraceEvent>,
+}
+
+@derive(std.Json)
+pub struct ProofSummary {
+    pub bfs_states: u64,
+    pub bfs_edges: u64,
+    pub bfs_depth: u64,
+    pub bfs_proved: bool,
+    pub liveness_proved: bool,
+    pub conform_proved: bool,
+    pub mutants_caught: u64,
+    pub mutants_total: u64,
+    pub codec_trials: u64,
+    pub proto_caps: str,
+}
+
+@derive(std.Json)
+pub struct DashboardReport {
+    pub blood_version: str,
+    pub protocol_name: str,
+    pub proof: ProofSummary,
+    pub scenarios: Vec<ScenarioSummary>,
+}
+
+pub fn mode_str(m: proto.PathMode) -> str {
+    match m {
+        proto.PathMode.Relay => "Relay",
+        proto.PathMode.Probing => "Probing",
+        proto.PathMode.Direct => "Direct",
+    }
+}
+
+pub fn nat_str(k: NatKind) -> str {
+    match k {
+        NatKind.Easy => "Easy (Cone) NAT",
+        NatKind.Symmetric => "Hard (Symmetric) NAT",
+    }
+}
+
+/// Helper to push a trace event with current peer/NAT telemetry.
+pub fn record_ev(
+    mut events: Vec<TraceEvent>,
+    tick_ms: u64,
+    from_node: str,
+    to_node: str,
+    via: str,
+    kind: str,
+    label: str,
+    status: str,
+    latency_ms: u64,
+    a: proto.Peer,
+    b: proto.Peer,
+    nat_a: NatRouter,
+    nat_b: NatRouter,
+    note: str,
+) {
+    events.push(TraceEvent {
+        tick_ms,
+        from_node: from_node.clone(),
+        to_node: to_node.clone(),
+        via: via.clone(),
+        kind: kind.clone(),
+        label: label.clone(),
+        status: status.clone(),
+        latency_ms,
+        peer_a_mode: mode_str(a.mode),
+        peer_b_mode: mode_str(b.mode),
+        peer_a_gen: a.generation,
+        peer_b_gen: b.generation,
+        nat_a_bindings: nat_a.bindings.len(),
+        nat_b_bindings: nat_b.bindings.len(),
+        note: note.clone(),
+    })
+}
+
+/// Scenario 1: Easy NAT <-> Easy NAT — Instant Relay, then background UDP hole-punch hot-swap!
+pub fn run_easy_nat_scenario() -> ScenarioSummary {
+    let caps = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+    let a = proto.Peer.new(0u8, caps)
+    let b = proto.Peer.new(1u8, caps)
+    let local_a = proto.Endpoint.new(10u8, 0u8, 0u8, 2u8, 40000u16)
+    let local_b = proto.Endpoint.new(192u8, 168u8, 1u8, 5u8, 50000u16)
+    let relay_ep = proto.Endpoint.new(34u8, 120u8, 0u8, 1u8, 443u16)
+
+    let nat_a = NatRouter.new("NAT A", NatKind.Easy, 203u8, 0u8, 113u8, 10u8, 41000u16, 1u16, 11u64)
+    let nat_b = NatRouter.new("NAT B", NatKind.Easy, 198u8, 51u8, 100u8, 20u8, 52000u16, 1u16, 22u64)
+
+    let events = Vec.new<TraceEvent>()
+    let t: u64 = 0u64
+    let probes_sent: u64 = 0u64
+
+    // Both peers register with Relay -> opens Easy NAT bindings
+    let pub_a = nat_a.outbound(local_a, relay_ep)
+    let pub_b = nat_b.outbound(local_b, relay_ep)
+    record_ev(mut events, t, "Peer A", "Relay", "relay", "Register", "Hello (${pub_a.format()})", "ok", 42u64, a, b, nat_a, nat_b, "Peer A checks into Relay; Easy NAT A maps :40000 -> :41000")
+    t = t + 10u64
+    record_ev(mut events, t, "Peer B", "Relay", "relay", "Register", "Hello (${pub_b.format()})", "ok", 43u64, a, b, nat_a, nat_b, "Peer B checks into Relay; Easy NAT B maps :50000 -> :52000")
+
+    // Msg #1 flows immediately via Relay (0ms startup wait!)
+    t = t + 40u64
+    let out_a = Vec.new<proto.OutAction>()
+    let _ = a.send_data(101u64, proto.Capability.SendMessage, mut out_a)
+    let out_b = Vec.new<proto.OutAction>()
+    if out_a[0u64] is proto.OutAction.SendRelay { pkt: p1 } {
+        b.on_packet(p1, pub_a, true, mut out_b)
+        record_ev(mut events, t, "Peer A", "Peer B", "relay", "Data", "Data #1 (85ms via Relay)", "delivered", 85u64, a, b, nat_a, nat_b, "Zero wait time: Data #1 starts flowing immediately through Relay while Direct punch races in background")
+    }
+
+    // Deliver ACK #1 via Relay
+    t = t + 85u64
+    if out_b.len() >= 2u64 {
+        if out_b[1u64] is proto.OutAction.SendRelay { pkt: ack1 } {
+            out_a.clear()
+            a.on_packet(ack1, pub_b, true, mut out_a)
+            record_ev(mut events, t, "Peer B", "Peer A", "relay", "Ack", "Ack #1 (Relay)", "ok", 85u64, a, b, nat_a, nat_b, "Peer A receives Ack #1 via Relay")
+        }
+    }
+
+    // Background simultaneous hole-punch: A probes B (opens NAT A pinhole, blocked by NAT B initially if B hasn't punched yet!)
+    t = t + 20u64
+    out_a.clear()
+    a.start_probe(pub_b, 9001u64, mut out_a)
+    probes_sent = probes_sent + 1u64
+    let probe_src_a = nat_a.outbound(local_a, pub_b)
+    // Peer A's probe hits Easy NAT B (which already opened its cone mapping when talking to Relay!)
+    let landed_b = nat_b.inbound(probe_src_a, pub_b)
+    if landed_b is .Some(_) {
+        record_ev(mut events, t, "Peer A", "Peer B", "direct", "PunchProbe", "Probe gen=1 -> ${pub_b.format()}", "punched", 18u64, a, b, nat_a, nat_b, "Easy NAT B allows inbound UDP to its Cone port :52000 — pinhole punched!")
+        t = t + 18u64
+        if out_a[0u64] is proto.OutAction.SendDirect { pkt: probe_pkt, .. } {
+            out_b.clear()
+            b.on_packet(probe_pkt, probe_src_a, false, mut out_b)
+            if out_b.len() > 0u64 {
+                if out_b[0u64] is proto.OutAction.SendDirect { pkt: punch_ack, .. } {
+                    let probe_src_b = nat_b.outbound(local_b, probe_src_a)
+                    let landed_a = nat_a.inbound(probe_src_b, probe_src_a)
+                    if landed_a is .Some(_) {
+                        out_a.clear()
+                        a.on_packet(punch_ack, probe_src_b, false, mut out_a)
+                        record_ev(mut events, t, "Peer B", "Peer A", "direct", "PunchAck", "PunchAck gen=1 (HOT-SWAP!)", "upgraded", 18u64, a, b, nat_a, nat_b, "2-way direct reachability verified! Peer A hot-swaps Relay -> Direct (18ms RTT)")
+                    }
+                }
+            }
+        }
+    }
+
+    // Also let Peer B probe Peer A so both directions are Direct
+    t = t + 15u64
+    out_b.clear()
+    b.start_probe(pub_a, 9002u64, mut out_b)
+    probes_sent = probes_sent + 1u64
+    if out_b[0u64] is proto.OutAction.SendDirect { pkt: pb_pkt, .. } {
+        out_a.clear()
+        a.on_packet(pb_pkt, pub_b, false, mut out_a)
+        if out_a.len() > 0u64 {
+            if out_a[0u64] is proto.OutAction.SendDirect { pkt: pa_ack, .. } {
+                out_b.clear()
+                b.on_packet(pa_ack, pub_a, false, mut out_b)
+                record_ev(mut events, t, "Peer A", "Peer B", "direct", "PunchAck", "Symmetric Direct ready", "upgraded", 18u64, a, b, nat_a, nat_b, "Peer B also upgrades to Direct — full bi-directional direct UDP active")
+            }
+        }
+    }
+
+    // Messages #2, #3, #4 now fly Direct at 18ms!
+    for i in 2u64..=4u64 {
+        t = t + 25u64
+        out_a.clear()
+        let _ = a.send_data(100u64 + i, proto.Capability.SendMessage, mut out_a)
+        if out_a[0u64] is proto.OutAction.SendDirect { pkt: dp, target } {
+            let src_a = nat_a.outbound(local_a, target)
+            if nat_b.inbound(src_a, target) is .Some(_) {
+                out_b.clear()
+                b.on_packet(dp, src_a, false, mut out_b)
+                record_ev(mut events, t, "Peer A", "Peer B", "direct", "Data", "Data #$i (18ms Direct!)", "delivered", 18u64, a, b, nat_a, nat_b, "Direct P2P delivery bypassing Relay — 4.7x lower latency")
+                if out_b.len() >= 2u64 {
+                    if out_b[1u64] is proto.OutAction.SendDirect { pkt: da, .. } {
+                        out_a.clear()
+                        a.on_packet(da, pub_b, false, mut out_a)
+                    }
+                }
+            }
+        }
+    }
+
+    ScenarioSummary {
+        id: "easy_nat",
+        title: "Easy NAT <-> Easy NAT",
+        subtitle: "Instant Relay startup + clean UDP hole-punch hot-swap (85ms -> 18ms)",
+        nat_a_kind: nat_str(NatKind.Easy),
+        nat_b_kind: nat_str(NatKind.Easy),
+        relay_delivered: b.relay_deliveries,
+        direct_delivered: b.direct_deliveries,
+        nat_drops: nat_a.dropped_inbound + nat_b.dropped_inbound,
+        cap_denials: b.rejected_caps,
+        probes_sent,
+        upgraded_direct: a.mode is .Direct,
+        avg_relay_ms: 85u64,
+        avg_direct_ms: 18u64,
+        events,
+    }
+}
+
+/// Scenario 2: Hard (Symmetric) NAT — Naive Punch FAILS, Birthday-Paradox Port Spray SUCCEEDS!
+pub fn run_symmetric_nat_scenario() -> ScenarioSummary {
+    let caps = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+    let a = proto.Peer.new(0u8, caps)
+    let b = proto.Peer.new(1u8, caps)
+    let local_a = proto.Endpoint.new(10u8, 0u8, 0u8, 2u8, 40000u16)
+    let local_b = proto.Endpoint.new(100u8, 64u8, 0u8, 9u8, 50000u16)
+    let relay_ep = proto.Endpoint.new(34u8, 120u8, 0u8, 1u8, 443u16)
+
+    // NAT A is Easy Cone; NAT B is Hard Symmetric (CGNAT) across a 64-port lab window (scaled from 65k so Birthday Paradox hits visibly!)
+    let nat_a = NatRouter.new("NAT A (Home)", NatKind.Easy, 203u8, 0u8, 113u8, 10u8, 41000u16, 1u16, 101u64)
+    let nat_b = NatRouter.new("NAT B (CGNAT)", NatKind.Symmetric, 172u8, 217u8, 8u8, 44u8, 55000u16, 64u16, 777u64)
+
+    let events = Vec.new<TraceEvent>()
+    let t: u64 = 0u64
+    let probes_sent: u64 = 0u64
+
+    let pub_a = nat_a.outbound(local_a, relay_ep)
+    let pub_b_relay = nat_b.outbound(local_b, relay_ep)
+    record_ev(mut events, t, "Peer A", "Relay", "relay", "Register", "Easy NAT -> ${pub_a.format()}", "ok", 40u64, a, b, nat_a, nat_b, "Peer A behind Home Wi-Fi (Easy NAT)")
+    t = t + 10u64
+    record_ev(mut events, t, "Peer B", "Relay", "relay", "Register", "Hard NAT -> ${pub_b_relay.format()}", "ok", 55u64, a, b, nat_a, nat_b, "Peer B behind Carrier CGNAT (Symmetric): assigns a DIFFERENT port for every destination!")
+
+    // Msg #1 flows safely over Relay
+    t = t + 45u64
+    let out_a = Vec.new<proto.OutAction>()
+    let _ = a.send_data(201u64, proto.Capability.SendMessage, mut out_a)
+    let out_b = Vec.new<proto.OutAction>()
+    if out_a[0u64] is proto.OutAction.SendRelay { pkt: p1 } {
+        b.on_packet(p1, pub_a, true, mut out_b)
+        record_ev(mut events, t, "Peer A", "Peer B", "relay", "Data", "Data #1 (95ms via Relay)", "delivered", 95u64, a, b, nat_a, nat_b, "Traffic keeps flowing over Relay while we try to beat Symmetric NAT B")
+        if out_b.len() >= 2u64 {
+            if out_b[1u64] is proto.OutAction.SendRelay { pkt: ack1 } {
+                out_a.clear()
+                a.on_packet(ack1, pub_b_relay, true, mut out_a)
+            }
+        }
+    }
+
+    // Attempt 1: Classic single-port hole punch -> BLOCKED by Symmetric NAT B!
+    t = t + 30u64
+    out_a.clear()
+    a.start_probe(pub_b_relay, 3001u64, mut out_a)
+    probes_sent = probes_sent + 1u64
+    let src_a = nat_a.outbound(local_a, pub_b_relay)
+    let blocked = nat_b.inbound(src_a, pub_b_relay)
+    assert blocked is .None
+    record_ev(mut events, t, "Peer A", "NAT B", "direct", "PunchProbe", "Naive Probe -> ${pub_b_relay.format()}", "dropped", 22u64, a, b, nat_a, nat_b, "BLOCKED! Symmetric NAT B bound :${pub_b_relay.port} ONLY to Relay, not Peer A. Classic hole-punching fails here!")
+
+    // Attempt 2: Birthday-Paradox Port Spray!
+    // Peer B opens 12 outbound sockets/bindings toward Peer A's Easy NAT IP across ports,
+    // while Peer A sprays probes across random candidate ports in NAT B's port space!
+    t = t + 35u64
+    let rng: u64 = 424242u64
+    // Peer B opens 10 symmetric NAT pinholes aimed at Peer A's public endpoint
+    for j in 0u64..10u64 {
+        let local_b_j = proto.Endpoint { ip: local_b.ip, port: local_b.port + j.to_u16() }
+        let _ = nat_b.outbound(local_b_j, pub_a)
+    }
+    record_ev(mut events, t, "Peer B", "NAT B", "direct", "SprayOpen", "Open 10 Symmetric pinholes", "ok", 10u64, a, b, nat_a, nat_b, "Birthday Paradox phase 1: Peer B opens 10 outbound pinholes toward Peer A on random CGNAT ports")
+
+    // Peer A sprays candidate ports until collision!
+    let hit = false
+    let hit_ep = pub_b_relay
+    let spray_count: u64 = 0u64
+    for step in 0u64..48u64 {
+        if hit { break }
+        rng = next_rand(mut rng)
+        let guess_port = 55000u16 + ((rng >> 16u64) % 64u64).to_u16()
+        let cand = proto.Endpoint { ip: nat_b.public_ip, port: guess_port }
+        out_a.clear()
+        a.start_probe(cand, 4000u64 + step, mut out_a)
+        probes_sent = probes_sent + 1u64
+        spray_count = spray_count + 1u64
+        let sa = nat_a.outbound(local_a, cand)
+        if nat_b.inbound(sa, cand) is .Some(_) {
+            hit = true
+            hit_ep = cand
+            t = t + 20u64
+            record_ev(mut events, t, "Peer A", "Peer B", "direct", "BirthdayHit", "Spray #$spray_count COLLISION on :${cand.port}!", "punched", 22u64, a, b, nat_a, nat_b, "Birthday Paradox COLLISION on probe #$spray_count! Random spray matched one of Peer B's open CGNAT ports")
+            if out_a[0u64] is proto.OutAction.SendDirect { pkt: probe_pkt, .. } {
+                out_b.clear()
+                b.on_packet(probe_pkt, sa, false, mut out_b)
+                if out_b.len() > 0u64 {
+                    if out_b[0u64] is proto.OutAction.SendDirect { pkt: punch_ack, .. } {
+                        t = t + 22u64
+                        out_a.clear()
+                        a.on_packet(punch_ack, cand, false, mut out_a)
+                        record_ev(mut events, t, "Peer B", "Peer A", "direct", "PunchAck", "PunchAck via :${cand.port} (HOT-SWAP!)", "upgraded", 22u64, a, b, nat_a, nat_b, "Hard Symmetric NAT defeated! Peer A hot-swaps to Direct UDP (22ms vs 95ms Relay)")
+                    }
+                }
+            }
+        } else if step == 0u64 || step == 2u64 {
+            t = t + 5u64
+            record_ev(mut events, t, "Peer A", "NAT B", "direct", "SprayMiss", "Spray #$spray_count -> :$guess_port", "dropped", 22u64, a, b, nat_a, nat_b, "Spray probe missed open CGNAT ports (expected during Birthday spray)")
+        }
+    }
+
+    // Send 2 messages over the newly punched Direct path!
+    for i in 2u64..=3u64 {
+        t = t + 28u64
+        out_a.clear()
+        let _ = a.send_data(200u64 + i, proto.Capability.SendMessage, mut out_a)
+        if out_a[0u64] is proto.OutAction.SendDirect { pkt: dp, target } {
+            let sa = nat_a.outbound(local_a, target)
+            if nat_b.inbound(sa, target) is .Some(_) {
+                out_b.clear()
+                b.on_packet(dp, sa, false, mut out_b)
+                record_ev(mut events, t, "Peer A", "Peer B", "direct", "Data", "Data #$i (22ms Direct!)", "delivered", 22u64, a, b, nat_a, nat_b, "Direct packet cruising through the Birthday-punched CGNAT pinhole")
+                if out_b.len() >= 2u64 {
+                    if out_b[1u64] is proto.OutAction.SendDirect { pkt: da, .. } {
+                        out_a.clear()
+                        a.on_packet(da, hit_ep, false, mut out_a)
+                    }
+                }
+            }
+        }
+    }
+
+    ScenarioSummary {
+        id: "symmetric_nat",
+        title: "Easy NAT <-> Hard (Symmetric) NAT",
+        subtitle: "Classic punch blocked by CGNAT -> Birthday-Paradox port spray breaks through!",
+        nat_a_kind: nat_str(NatKind.Easy),
+        nat_b_kind: nat_str(NatKind.Symmetric),
+        relay_delivered: b.relay_deliveries,
+        direct_delivered: b.direct_deliveries,
+        nat_drops: nat_a.dropped_inbound + nat_b.dropped_inbound,
+        cap_denials: b.rejected_caps,
+        probes_sent,
+        upgraded_direct: a.mode is .Direct,
+        avg_relay_ms: 95u64,
+        avg_direct_ms: 22u64,
+        events,
+    }
+}
+
+/// Scenario 3: Mid-Stream IP Roaming (Wi-Fi -> 5G) + Stale Packet Rejection + Seamless Recovery!
+pub fn run_roaming_scenario() -> ScenarioSummary {
+    let caps = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+    let a = proto.Peer.new(0u8, caps)
+    let b = proto.Peer.new(1u8, caps)
+    let local_a = proto.Endpoint.new(10u8, 0u8, 0u8, 2u8, 40000u16)
+    let local_b = proto.Endpoint.new(192u8, 168u8, 1u8, 5u8, 50000u16)
+    let relay_ep = proto.Endpoint.new(34u8, 120u8, 0u8, 1u8, 443u16)
+
+    let nat_a = NatRouter.new("NAT A", NatKind.Easy, 203u8, 0u8, 113u8, 10u8, 41000u16, 1u16, 33u64)
+    let nat_b = NatRouter.new("NAT B", NatKind.Easy, 198u8, 51u8, 100u8, 20u8, 52000u16, 1u16, 44u64)
+
+    let events = Vec.new<TraceEvent>()
+    let t: u64 = 0u64
+    let probes_sent: u64 = 0u64
+
+    let pub_a_wifi = nat_a.outbound(local_a, relay_ep)
+    let pub_b = nat_b.outbound(local_b, relay_ep)
+
+    // Fast-forward direct establishment on Wi-Fi (gen=1)
+    let out_a = Vec.new<proto.OutAction>()
+    let out_b = Vec.new<proto.OutAction>()
+    a.start_probe(pub_b, 5001u64, mut out_a)
+    probes_sent = probes_sent + 1u64
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: pr, .. } {
+        b.on_packet(pr, pub_a_wifi, false, mut out_b)
+        if out_b[0u64] is proto.OutAction.SendDirect { pkt: pa, .. } {
+            out_a.clear()
+            a.on_packet(pa, pub_b, false, mut out_a)
+        }
+    }
+    record_ev(mut events, t, "Peer A", "Peer B", "direct", "PunchAck", "Direct established on Wi-Fi (gen=1)", "upgraded", 16u64, a, b, nat_a, nat_b, "Peers cruising on Direct UDP over Wi-Fi (${pub_a_wifi.format()})")
+
+    // Msg #1 delivered on Direct Wi-Fi
+    t = t + 25u64
+    out_a.clear()
+    let _ = a.send_data(301u64, proto.Capability.SendMessage, mut out_a)
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: p1, .. } {
+        out_b.clear()
+        b.on_packet(p1, pub_a_wifi, false, mut out_b)
+        record_ev(mut events, t, "Peer A", "Peer B", "direct", "Data", "Data #1 (16ms Direct Wi-Fi)", "delivered", 16u64, a, b, nat_a, nat_b, "Fast direct delivery on Wi-Fi")
+        if out_b.len() >= 2u64 {
+            if out_b[1u64] is proto.OutAction.SendDirect { pkt: a1, .. } {
+                out_a.clear()
+                a.on_packet(a1, pub_b, false, mut out_a)
+            }
+        }
+    }
+
+    // Msg #2 sent on Direct, THEN Wi-Fi drops and phone switches to 5G mid-flight!
+    t = t + 30u64
+    out_a.clear()
+    let _ = a.send_data(302u64, proto.Capability.SendMessage, mut out_a)
+    record_ev(mut events, t, "Peer A", "NAT A", "direct", "Data", "Data #2 lost (Wi-Fi dropped!)", "dropped", 16u64, a, b, nat_a, nat_b, "User walked out the door! Wi-Fi died mid-flight; Data #2 vanished on old Direct path")
+
+    // Peer A switches network to 5G (new IP, cleared NAT table) and calls roam_ip()
+    t = t + 20u64
+    nat_a.switch_network(172u8, 56u8, 12u8, 99u8, NatKind.Easy, 49123u16)
+    let pub_a_5g = nat_a.outbound(local_a, relay_ep)
+    out_a.clear()
+    a.roam_ip(mut out_a)
+    record_ev(mut events, t, "Peer A", "Relay", "relay", "PathSwitch", "ROAM Wi-Fi -> 5G (gen=2, ${pub_a_5g.format()})", "roamed", 50u64, a, b, nat_a, nat_b, "Peer A bumps generation=2, falls back to Relay instantly, and rescues in-flight Data #2!")
+
+    // Process PathSwitch + Rescued Data #2 via Relay
+    t = t + 50u64
+    for ev in out_a {
+        if ev is proto.OutAction.SendRelay { pkt } {
+            out_b.clear()
+            b.on_packet(pkt, pub_a_5g, true, mut out_b)
+            match pkt.kind {
+                proto.PacketKind.Data { seq, .. } => {
+                    record_ev(mut events, t, "Peer A", "Peer B", "relay", "DataRescue", "Rescued Data #$seq via Relay (0 loss!)", "delivered", 88u64, a, b, nat_a, nat_b, "In-flight Data #2 rescued seamlessly over Relay — zero dropped messages across IP change!")
+                    for bev in out_b {
+                        if bev is proto.OutAction.SendRelay { pkt: ack_p } {
+                            let tmp = Vec.new<proto.OutAction>()
+                            a.on_packet(ack_p, pub_b, true, mut tmp)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Late stale PunchAck from gen=1 arrives — MUST BE IGNORED!
+    t = t + 15u64
+    let stale_ack = proto.Packet { sender: 1u8, kind: proto.PacketKind.PunchAck { nonce: 5001u64, generation: 1u64 } }
+    out_a.clear()
+    a.on_packet(stale_ack, pub_b, false, mut out_a)
+    assert a.mode is .Relay
+    record_ev(mut events, t, "Peer B", "Peer A", "direct", "StalePunchAck", "Late PunchAck gen=1 REJECTED", "rejected", 20u64, a, b, nat_a, nat_b, "Generation fence blocked stale Wi-Fi PunchAck (proven by Blood model checker!)")
+
+    // Re-punch on 5G (gen=2) -> back to Direct!
+    t = t + 25u64
+    out_a.clear()
+    a.start_probe(pub_b, 6002u64, mut out_a)
+    probes_sent = probes_sent + 1u64
+    let src_5g = nat_a.outbound(local_a, pub_b)
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: p2, .. } {
+        out_b.clear()
+        b.on_packet(p2, src_5g, false, mut out_b)
+        if out_b[0u64] is proto.OutAction.SendDirect { pkt: pa2, .. } {
+            out_a.clear()
+            a.on_packet(pa2, pub_b, false, mut out_a)
+            record_ev(mut events, t, "Peer B", "Peer A", "direct", "PunchAck", "Re-punched on 5G gen=2 (HOT-SWAP!)", "upgraded", 28u64, a, b, nat_a, nat_b, "Back on Direct UDP over 5G with zero session interruption")
+        }
+    }
+
+    // Msg #3 flies Direct on 5G!
+    t = t + 28u64
+    out_a.clear()
+    let _ = a.send_data(303u64, proto.Capability.SendMessage, mut out_a)
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: p3, .. } {
+        out_b.clear()
+        b.on_packet(p3, src_5g, false, mut out_b)
+        record_ev(mut events, t, "Peer A", "Peer B", "direct", "Data", "Data #3 (28ms Direct 5G)", "delivered", 28u64, a, b, nat_a, nat_b, "Session continues smoothly over Direct 5G")
+    }
+
+    ScenarioSummary {
+        id: "ip_roaming",
+        title: "Mid-Stream Wi-Fi -> 5G Roaming",
+        subtitle: "Zero dropped packets on IP change + stale gen=1 rejection + auto re-punch",
+        nat_a_kind: "Wi-Fi -> 5G Roam",
+        nat_b_kind: nat_str(NatKind.Easy),
+        relay_delivered: b.relay_deliveries,
+        direct_delivered: b.direct_deliveries,
+        nat_drops: 1u64,
+        cap_denials: b.rejected_caps,
+        probes_sent,
+        upgraded_direct: a.mode is .Direct,
+        avg_relay_ms: 88u64,
+        avg_direct_ms: 22u64,
+        events,
+    }
+}
+
+/// Scenario 4: Compiler-Enforced Zero-Trust Capability Boundary
+pub fn run_capability_scenario() -> ScenarioSummary {
+    // Peer B only grants ReadStatus + SendMessage (NO AdminExec!)
+    let caps_limited = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+    let a = proto.Peer.new(0u8, caps_limited)
+    let b = proto.Peer.new(1u8, caps_limited)
+    let ep_a = proto.Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16)
+    let ep_b = proto.Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16)
+    let nat_a = NatRouter.new("NAT A", NatKind.Easy, 203u8, 0u8, 113u8, 10u8, 41000u16, 1u16, 55u64)
+    let nat_b = NatRouter.new("NAT B", NatKind.Easy, 198u8, 51u8, 100u8, 20u8, 52000u16, 1u16, 66u64)
+
+    let events = Vec.new<TraceEvent>()
+    let t: u64 = 0u64
+
+    // Direct already active
+    let out_a = Vec.new<proto.OutAction>()
+    let out_b = Vec.new<proto.OutAction>()
+    a.start_probe(ep_b, 7001u64, mut out_a)
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: pr, .. } {
+        b.on_packet(pr, ep_a, false, mut out_b)
+        if out_b[0u64] is proto.OutAction.SendDirect { pkt: pa, .. } {
+            out_a.clear()
+            a.on_packet(pa, ep_b, false, mut out_a)
+        }
+    }
+
+    // 1. Authorized ReadStatus -> Allowed (handler only `needs { ReadStatusCap }`)
+    t = t + 20u64
+    out_a.clear()
+    let _ = a.send_data(401u64, proto.Capability.ReadStatus, mut out_a)
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: p1, .. } {
+        out_b.clear()
+        b.on_packet(p1, ep_a, false, mut out_b)
+        record_ev(mut events, t, "Peer A", "Peer B", "direct", "CapAllow", "RPC ReadStatus (ALLOWED)", "delivered", 15u64, a, b, nat_a, nat_b, "Granted capability; Blood compiler proves handler only `needs { ReadStatusCap }` (caps: [])")
+        if out_b.len() >= 2u64 {
+            if out_b[1u64] is proto.OutAction.SendDirect { pkt: a1, .. } {
+                out_a.clear()
+                a.on_packet(a1, ep_b, false, mut out_a)
+            }
+        }
+    }
+
+    // 2. Unauthorized AdminExec -> DENIED at protocol boundary (and impossible to call in ReadStatus handler!)
+    t = t + 30u64
+    let evil = proto.Packet { sender: 0u8, kind: proto.PacketKind.Data { seq: 2u64, payload_id: 666u64, cap: proto.Capability.AdminExec } }
+    out_b.clear()
+    b.on_packet(evil, ep_a, false, mut out_b)
+    record_ev(mut events, t, "Peer A", "Peer B", "direct", "CapDeny", "RPC AdminExec (DENIED!)", "rejected", 15u64, a, b, nat_a, nat_b, "Zero-trust boundary blocked ungranted AdminExec; proto package itself has `caps: []` (zero OS/Fs/Process access)")
+
+    // 3. Authorized SendMessage -> Allowed and sequence unbroken!
+    t = t + 30u64
+    out_a.clear()
+    let _ = a.send_data(402u64, proto.Capability.SendMessage, mut out_a)
+    if out_a[0u64] is proto.OutAction.SendDirect { pkt: p2, .. } {
+        out_b.clear()
+        b.on_packet(p2, ep_a, false, mut out_b)
+        record_ev(mut events, t, "Peer A", "Peer B", "direct", "CapAllow", "RPC SendMessage (ALLOWED)", "delivered", 15u64, a, b, nat_a, nat_b, "Authorized RPC continues cleanly; sequence counter unaffected by denied AdminExec")
+    }
+
+    ScenarioSummary {
+        id: "capabilities",
+        title: "Zero-Trust Capability Boundary",
+        subtitle: "Per-peer capability bitmask + Blood compile-time `caps: []` & `needs` enforcement",
+        nat_a_kind: nat_str(NatKind.Easy),
+        nat_b_kind: nat_str(NatKind.Easy),
+        relay_delivered: b.relay_deliveries,
+        direct_delivered: b.direct_deliveries,
+        nat_drops: 0u64,
+        cap_denials: b.rejected_caps,
+        probes_sent: 1u64,
+        upgraded_direct: a.mode is .Direct,
+        avg_relay_ms: 85u64,
+        avg_direct_ms: 15u64,
+        events,
+    }
+}

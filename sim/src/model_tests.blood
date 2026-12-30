@@ -1,0 +1,54 @@
+namespace sim
+
+test "stage1: exhaustive BFS, liveness, real-code conformance & mutation gates" {
+    let sp = verify.spec<VeinModel, VeinState, VeinAct>(VeinModel {})
+
+    let space = sp.explore(.{ name: "vein_hotswap", deadlock: true })
+    sp.liveness(space, .{ name: "vein_hotswap_liveness" })
+
+    let sut = VeinSut.new()
+    sp.conform(space, mut sut, .{ name: "vein_real_peer_conform" })
+
+    let stale_bug = verify.spec<VeinModel, VeinState, VeinAct>(VeinModel { bug_accept_stale_punch: true })
+        .try_explore(.{ name: "mutant_stale", deadlock: true }).verdict
+    let dup_bug = verify.spec<VeinModel, VeinState, VeinAct>(VeinModel { bug_double_deliver: true })
+        .try_explore(.{ name: "mutant_dup", deadlock: true }).verdict
+
+    verify.assert_all_break([
+        verify.breaks("accept_stale_punch_ack", stale_bug, op: .Some("roaming"), kind: .Some(.Custom("stale_punch_upgrade"))),
+        verify.breaks("double_deliver_on_overlap", dup_bug, op: .Some("delivery"), kind: .Some(.Custom("double_delivery"))),
+    ])
+}
+
+test "stage1: property-based wire codec round-trip & fuzz corruption" {
+    verify.property(seed: 1337u64, trials: 300u64) { mut t =>
+        let sender = t.pick(2u64).to_u8()
+        let kind_idx = t.pick(5u64)
+        let a = t.draw<u64>()
+        let b = t.draw<u64>()
+        let cap_idx = t.pick(3u64)
+        let cap = match cap_idx {
+            0u64 => proto.Capability.ReadStatus,
+            1u64 => proto.Capability.SendMessage,
+            _ => proto.Capability.AdminExec,
+        }
+        let kind = match kind_idx {
+            0u64 => proto.PacketKind.Data { seq: a, payload_id: b, cap },
+            1u64 => proto.PacketKind.Ack { seq: a, via_direct: t.bool() },
+            2u64 => proto.PacketKind.PunchProbe { nonce: a, generation: b },
+            3u64 => proto.PacketKind.PunchAck { nonce: a, generation: b },
+            _ => proto.PacketKind.PathSwitch { generation: a },
+        }
+        let pkt = proto.Packet { sender, kind }
+        let raw = proto.encode_packet(pkt)
+        let ok_rt = match try proto.decode_packet(raw.view_of()) {
+            .Ok(decoded) => decoded == pkt,
+            .Err(_) => false,
+        }
+        let flip_idx = t.pick(32u64)
+        let bit = 1u8 << t.pick(8u64).to_u8()
+        raw[flip_idx] = raw[flip_idx] ^ bit
+        let ok_corrupt = (try proto.decode_packet(raw.view_of())).is_err()
+        ok_rt && ok_corrupt
+    }
+}

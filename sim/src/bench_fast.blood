@@ -1,0 +1,7 @@
+namespace sim.bench_fast
+
+pub fn main() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let acc = proto.hot_workload_fast(1000000u64)
+    let msg = std.bytes.of_str("vein-bench: iters=1000000 checksum=$acc\n")
+    std.sys.Stdio.write_out(msg.view_of())?
+}

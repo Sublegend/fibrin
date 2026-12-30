@@ -1,0 +1,109 @@
+namespace proto
+
+test "wire codec round-trips all packet kinds" {
+    let packets = [
+        Packet { sender: 0u8, kind: PacketKind.Data { seq: 1u64, payload_id: 999u64, cap: Capability.SendMessage } },
+        Packet { sender: 1u8, kind: PacketKind.Ack { seq: 42u64, via_direct: true } },
+        Packet { sender: 0u8, kind: PacketKind.PunchProbe { nonce: 777u64, generation: 2u64 } },
+        Packet { sender: 1u8, kind: PacketKind.PunchAck { nonce: 777u64, generation: 2u64 } },
+        Packet { sender: 0u8, kind: PacketKind.PathSwitch { generation: 3u64 } },
+    ]
+    for pkt in packets {
+        let raw = encode_packet(pkt)
+        assert raw.len() == 32u64
+        let decoded = decode_packet(raw.view_of())?
+        assert decoded == pkt
+    }
+}
+
+test "wire codec rejects bit flips via checksum" {
+    let pkt = Packet { sender: 0u8, kind: PacketKind.Data { seq: 5u64, payload_id: 123u64, cap: Capability.ReadStatus } }
+    let raw = encode_packet(pkt)
+    raw[10u64] = raw[10u64] ^ 1u8
+    let res = try decode_packet(raw.view_of())
+    assert res.is_err()
+}
+
+test "hot-swap relay to direct and lossless roaming" {
+    let caps = cap_bit(Capability.ReadStatus) | cap_bit(Capability.SendMessage)
+    let a = Peer.new(0u8, caps)
+    let b = Peer.new(1u8, caps)
+    let ep_a = Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16)
+    let ep_b = Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16)
+
+    // 1. Send immediately via Relay
+    let out_a = Vec.new<OutAction>()
+    let seq1 = a.send_data(101u64, Capability.SendMessage, mut out_a)
+    assert seq1 == 1u64
+    assert a.mode is .Relay
+    assert out_a.len() == 1u64
+    let OutAction.SendRelay { pkt: p1 } = out_a[0u64] else { assert false; return }
+
+    let out_b = Vec.new<OutAction>()
+    b.on_packet(p1, ep_a, true, mut out_b)
+    assert b.relay_deliveries == 1u64
+    assert b.recv_expected == 2u64
+
+    // 2. Background hole-punch succeeds -> upgrades to Direct
+    out_a.clear()
+    a.start_probe(ep_b, 888u64, mut out_a)
+    assert a.mode is .Probing
+    let OutAction.SendDirect { pkt: probe, .. } = out_a[0u64] else { assert false; return }
+
+    out_b.clear()
+    b.on_packet(probe, ep_a, false, mut out_b)
+    let OutAction.SendDirect { pkt: punch_ack, .. } = out_b[0u64] else { assert false; return }
+
+    out_a.clear()
+    a.on_packet(punch_ack, ep_b, false, mut out_a)
+    assert a.mode is .Direct
+
+    // 3. Unauthorized AdminExec is rejected at protocol boundary
+    let bad = Packet { sender: 0u8, kind: PacketKind.Data { seq: 2u64, payload_id: 666u64, cap: Capability.AdminExec } }
+    out_b.clear()
+    b.on_packet(bad, ep_a, false, mut out_b)
+    assert b.rejected_caps == 1u64
+    assert b.recv_expected == 2u64
+
+    // 4. Wi-Fi -> 5G roam falls back seamlessly to Relay without losing data
+    out_a.clear()
+    a.roam_ip(mut out_a)
+    assert a.mode is .Relay
+    assert a.generation == 2u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_zero_alloc_hot_check(
+    mut a: Peer,
+    mut b: Peer,
+    ep_a: Endpoint,
+    ep_b: Endpoint,
+    mut out_a: Vec<OutAction>,
+    mut out_b: Vec<OutAction>,
+    mut wire: [u8; 32],
+) -> u64 {
+    hot_loop_zero_alloc(100u64, mut a, mut b, ep_a, ep_b, mut out_a, mut out_b, mut wire)
+}
+
+test "stage4: @budget(max_heap_allocs: 0) proves zero-alloc packet hot loop" {
+    let caps = cap_bit(Capability.ReadStatus) | cap_bit(Capability.SendMessage)
+    let a = Peer.new(0u8, caps)
+    let b = Peer.new(1u8, caps)
+    let ep_a = Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16)
+    let ep_b = Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16)
+    let out_a = Vec.with_capacity<OutAction>(4u64)
+    let out_b = Vec.with_capacity<OutAction>(4u64)
+    let wire = [0u8; 32]
+
+    a.start_probe(ep_b, 777u64, mut out_a)
+    let OutAction.SendDirect { pkt: pr, .. } = out_a[0u64] else { assert false; return }
+    b.on_packet(pr, ep_a, false, mut out_b)
+    let OutAction.SendDirect { pkt: pa, .. } = out_b[0u64] else { assert false; return }
+    out_a.clear()
+    a.on_packet(pa, ep_b, false, mut out_a)
+
+    let total = run_zero_alloc_hot_check(mut a, mut b, ep_a, ep_b, mut out_a, mut out_b, mut wire)
+    assert total == 10100u64
+    assert a.acked_seq == 100u64
+    assert b.direct_deliveries == 100u64
+}

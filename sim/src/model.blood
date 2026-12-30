@@ -1,0 +1,451 @@
+namespace sim
+
+@derive(Copy, Eq, Hash, Show)
+pub struct VeinState {
+    pub mode: proto.PathMode,
+    pub generation: u64,
+    pub sent: u64,
+    pub delivered: u64,
+    pub acked: u64,
+    pub direct_misses: u64,
+    pub stale_upgrade_happened: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum VeinAct {
+    SendData,
+    StartProbe,
+    DeliverPunchAck,
+    DeliverStalePunchAck,
+    DeliverData,
+    DuplicateData,
+    DeliverAck,
+    RoamIp,
+    DirectTimeout,
+    Idle,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VeinPred {
+    InFlight,
+    AllAcked,
+}
+
+@derive(Copy, Eq, Show)
+pub enum VeinLaw {
+    DeliverDataLaw,
+    DeliverAckLaw,
+    TimeoutLaw,
+}
+
+@derive(Copy)
+pub struct VeinModel {
+    pub bug_accept_stale_punch: bool = false,
+    pub bug_double_deliver: bool = false,
+}
+
+impl verify.Named<VeinAct> for VeinModel {
+    fn action_name(_m: VeinModel, a: VeinAct) -> str {
+        match a {
+            VeinAct.SendData => "send_data",
+            VeinAct.StartProbe => "start_probe",
+            VeinAct.DeliverPunchAck => "deliver_punch_ack",
+            VeinAct.DeliverStalePunchAck => "deliver_stale_punch_ack",
+            VeinAct.DeliverData => "deliver_data",
+            VeinAct.DuplicateData => "duplicate_data",
+            VeinAct.DeliverAck => "deliver_ack",
+            VeinAct.RoamIp => "roam_ip",
+            VeinAct.DirectTimeout => "direct_timeout",
+            VeinAct.Idle => "idle",
+        }
+    }
+}
+
+impl verify.Model<VeinState, VeinAct> for VeinModel {
+    fn init(_m: VeinModel, mut out: Vec<VeinState>) {
+        out.push(VeinState {
+            mode: proto.PathMode.Relay,
+            generation: 1u64,
+            sent: 0u64,
+            delivered: 0u64,
+            acked: 0u64,
+            direct_misses: 0u64,
+            stale_upgrade_happened: false,
+        })
+    }
+
+    fn actions(_m: VeinModel, s: VeinState, mut out: Vec<VeinAct>) {
+        if s.sent < 2u64 && s.acked == s.sent {
+            out.push(VeinAct.SendData)
+        }
+        if s.mode is .Relay {
+            out.push(VeinAct.StartProbe)
+        }
+        if s.mode is .Probing {
+            out.push(VeinAct.DeliverPunchAck)
+        }
+        if s.generation > 1u64 && !(s.mode is .Direct) {
+            out.push(VeinAct.DeliverStalePunchAck)
+        }
+        if s.delivered < s.sent {
+            out.push(VeinAct.DeliverData)
+        }
+        if s.delivered > 0u64 {
+            out.push(VeinAct.DuplicateData)
+        }
+        if s.acked < s.delivered {
+            out.push(VeinAct.DeliverAck)
+        }
+        if s.generation < 3u64 {
+            out.push(VeinAct.RoamIp)
+        }
+        if s.mode is .Direct && s.delivered < s.sent {
+            out.push(VeinAct.DirectTimeout)
+        }
+        if s.sent == 2u64 && s.acked == 2u64 {
+            out.push(VeinAct.Idle)
+        }
+    }
+
+    fn step(m: VeinModel, s: VeinState, a: VeinAct) -> Option<VeinState> {
+        match a {
+            VeinAct.SendData => {
+                if s.sent < 2u64 && s.acked == s.sent {
+                    .Some(VeinState { sent: s.sent + 1u64, ..s })
+                } else {
+                    .None
+                }
+            },
+            VeinAct.StartProbe => {
+                if s.mode is .Relay {
+                    .Some(VeinState { mode: proto.PathMode.Probing, ..s })
+                } else {
+                    .None
+                }
+            },
+            VeinAct.DeliverPunchAck => {
+                if s.mode is .Probing {
+                    .Some(VeinState { mode: proto.PathMode.Direct, direct_misses: 0u64, ..s })
+                } else {
+                    .None
+                }
+            },
+            VeinAct.DeliverStalePunchAck => {
+                if s.generation > 1u64 && !(s.mode is .Direct) {
+                    if m.bug_accept_stale_punch {
+                        .Some(VeinState { mode: proto.PathMode.Direct, stale_upgrade_happened: true, ..s })
+                    } else {
+                        .Some(s)
+                    }
+                } else {
+                    .None
+                }
+            },
+            VeinAct.DeliverData => {
+                if s.delivered < s.sent {
+                    .Some(VeinState { delivered: s.delivered + 1u64, ..s })
+                } else {
+                    .None
+                }
+            },
+            VeinAct.DuplicateData => {
+                if s.delivered > 0u64 {
+                    if m.bug_double_deliver {
+                        .Some(VeinState { delivered: s.delivered + 1u64, ..s })
+                    } else {
+                        .Some(s)
+                    }
+                } else {
+                    .None
+                }
+            },
+            VeinAct.DeliverAck => {
+                if s.acked < s.delivered {
+                    let next_misses = if s.mode is .Direct { 0u64 } else { s.direct_misses }
+                    .Some(VeinState { acked: s.acked + 1u64, direct_misses: next_misses, ..s })
+                } else {
+                    .None
+                }
+            },
+            VeinAct.RoamIp => {
+                if s.generation < 3u64 {
+                    .Some(VeinState {
+                        mode: proto.PathMode.Relay,
+                        generation: s.generation + 1u64,
+                        direct_misses: 0u64,
+                        ..s
+                    })
+                } else {
+                    .None
+                }
+            },
+            VeinAct.DirectTimeout => {
+                if s.mode is .Direct && s.delivered < s.sent {
+                    let next_misses = s.direct_misses + 1u64
+                    if next_misses >= 2u64 {
+                        .Some(VeinState { mode: proto.PathMode.Relay, direct_misses: 0u64, ..s })
+                    } else {
+                        .Some(VeinState { direct_misses: next_misses, ..s })
+                    }
+                } else {
+                    .None
+                }
+            },
+            VeinAct.Idle => {
+                if s.sent == 2u64 && s.acked == 2u64 {
+                    .Some(s)
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+
+    fn check(_m: VeinModel, s: VeinState, mut broken: Vec<verify.FailureId>) {
+        if s.delivered > s.sent {
+            broken.push(verify.FailureId.invariant("delivery", .Custom("double_delivery")))
+        }
+        if s.acked > s.delivered {
+            broken.push(verify.FailureId.invariant("ack", .Custom("ack_without_delivery")))
+        }
+        if s.stale_upgrade_happened {
+            broken.push(verify.FailureId.invariant("roaming", .Custom("stale_punch_upgrade")))
+        }
+        if s.mode is .Direct && s.direct_misses >= 2u64 {
+            broken.push(verify.FailureId.invariant("timeout", .Custom("direct_misses_unbounded")))
+        }
+    }
+}
+
+impl verify.Temporal<VeinState, VeinAct, VeinPred, VeinLaw> for VeinModel {
+    fn holds(_m: VeinModel, p: VeinPred, s: VeinState) -> bool {
+        match p {
+            VeinPred.InFlight => s.acked < s.sent,
+            VeinPred.AllAcked => s.acked == s.sent,
+        }
+    }
+
+    fn law(_m: VeinModel, a: VeinAct) -> Option<VeinLaw> {
+        match a {
+            VeinAct.DeliverData => .Some(VeinLaw.DeliverDataLaw),
+            VeinAct.DeliverAck => .Some(VeinLaw.DeliverAckLaw),
+            VeinAct.DirectTimeout => .Some(VeinLaw.TimeoutLaw),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: VeinModel, law: VeinLaw) -> u8 {
+        match law {
+            VeinLaw.DeliverDataLaw => 0u8,
+            VeinLaw.DeliverAckLaw => 1u8,
+            VeinLaw.TimeoutLaw => 2u8,
+        }
+    }
+
+    fn properties(_m: VeinModel, mut props: Vec<verify.Property<VeinPred>>, mut fair: Vec<verify.Fairness<VeinLaw>>) {
+        props.push(verify.Property.LeadsTo {
+            trigger: VeinPred.InFlight,
+            response: VeinPred.AllAcked,
+        })
+        fair.push(verify.Fairness.Strong { law: VeinLaw.DeliverDataLaw })
+        fair.push(verify.Fairness.Strong { law: VeinLaw.DeliverAckLaw })
+        fair.push(verify.Fairness.Weak { law: VeinLaw.TimeoutLaw })
+    }
+}
+
+pub struct VeinSut {
+    pub a: proto.Peer,
+    pub b: proto.Peer,
+    pub ep_a: proto.Endpoint,
+    pub ep_b: proto.Endpoint,
+    pub probe_counter: u64,
+    pub last_pkt: Option<proto.Packet>,
+    pub last_via_relay: bool,
+    pub last_ack: Option<proto.Packet>,
+    pub last_ack_via_relay: bool,
+    pub pending_punch_ack: Option<proto.Packet>,
+}
+
+pub fn VeinSut.new() -> VeinSut {
+    let caps = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+    VeinSut {
+        a: proto.Peer.new(0u8, caps),
+        b: proto.Peer.new(1u8, caps),
+        ep_a: proto.Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16),
+        ep_b: proto.Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16),
+        probe_counter: 100u64,
+        last_pkt: .None,
+        last_via_relay: true,
+        last_ack: .None,
+        last_ack_via_relay: true,
+        pending_punch_ack: .None,
+    }
+}
+
+impl verify.Sut<VeinState, VeinAct> for VeinSut {
+    fn reset(mut sut: VeinSut) {
+        let caps = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+        sut.a = proto.Peer.new(0u8, caps)
+        sut.b = proto.Peer.new(1u8, caps)
+        sut.probe_counter = 100u64
+        sut.last_pkt = .None
+        sut.last_via_relay = true
+        sut.last_ack = .None
+        sut.last_ack_via_relay = true
+        sut.pending_punch_ack = .None
+    }
+
+    fn apply(mut sut: VeinSut, act: VeinAct) fails { verify.Refused } {
+        let out = Vec.new<proto.OutAction>()
+        match act {
+            VeinAct.SendData => {
+                if sut.a.next_seq > 2u64 || sut.a.acked_seq + 1u64 != sut.a.next_seq {
+                    fail verify.Refused {}
+                }
+                let _ = sut.a.send_data(sut.a.next_seq * 100u64, proto.Capability.SendMessage, mut out)
+                for ev in out {
+                    match ev {
+                        proto.OutAction.SendDirect { pkt, .. } => {
+                            sut.last_pkt = .Some(pkt)
+                            sut.last_via_relay = false
+                        },
+                        proto.OutAction.SendRelay { pkt } => {
+                            sut.last_pkt = .Some(pkt)
+                            sut.last_via_relay = true
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            VeinAct.StartProbe => {
+                if !(sut.a.mode is .Relay) { fail verify.Refused {} }
+                sut.probe_counter = sut.probe_counter + 1u64
+                sut.a.start_probe(sut.ep_b, sut.probe_counter, mut out)
+                for ev in out {
+                    if ev is proto.OutAction.SendDirect { pkt, .. } {
+                        let out_b = Vec.new<proto.OutAction>()
+                        sut.b.on_packet(pkt, sut.ep_a, false, mut out_b)
+                        for bev in out_b {
+                            if bev is proto.OutAction.SendDirect { pkt: ack_pkt, .. } {
+                                sut.pending_punch_ack = .Some(ack_pkt)
+                            }
+                        }
+                    }
+                }
+            },
+            VeinAct.DeliverPunchAck => {
+                if !(sut.a.mode is .Probing) { fail verify.Refused {} }
+                let .Some(ack_pkt) = sut.pending_punch_ack else { fail verify.Refused {} }
+                sut.a.on_packet(ack_pkt, sut.ep_b, false, mut out)
+                sut.pending_punch_ack = .None
+            },
+            VeinAct.DeliverStalePunchAck => {
+                if sut.a.generation <= 1u64 || sut.a.mode is .Direct { fail verify.Refused {} }
+                let stale = proto.Packet {
+                    sender: 1u8,
+                    kind: proto.PacketKind.PunchAck {
+                        nonce: sut.probe_counter,
+                        generation: sut.a.generation - 1u64,
+                    },
+                }
+                sut.a.on_packet(stale, sut.ep_b, false, mut out)
+            },
+            VeinAct.DeliverData => {
+                let sent = sut.a.next_seq - 1u64
+                let delivered = sut.b.recv_expected - 1u64
+                if delivered >= sent { fail verify.Refused {} }
+                let .Some(pkt) = sut.last_pkt else { fail verify.Refused {} }
+                sut.b.on_packet(pkt, sut.ep_a, sut.last_via_relay, mut out)
+                for ev in out {
+                    match ev {
+                        proto.OutAction.SendDirect { pkt: ap, .. } => {
+                            sut.last_ack = .Some(ap)
+                            sut.last_ack_via_relay = false
+                        },
+                        proto.OutAction.SendRelay { pkt: ap } => {
+                            sut.last_ack = .Some(ap)
+                            sut.last_ack_via_relay = true
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            VeinAct.DuplicateData => {
+                let delivered = sut.b.recv_expected - 1u64
+                if delivered == 0u64 { fail verify.Refused {} }
+                let dup = proto.Packet {
+                    sender: 0u8,
+                    kind: proto.PacketKind.Data {
+                        seq: delivered,
+                        payload_id: delivered * 100u64,
+                        cap: proto.Capability.SendMessage,
+                    },
+                }
+                sut.b.on_packet(dup, sut.ep_a, true, mut out)
+            },
+            VeinAct.DeliverAck => {
+                let delivered = sut.b.recv_expected - 1u64
+                if sut.a.acked_seq >= delivered { fail verify.Refused {} }
+                let ack = sut.last_ack ?? proto.Packet {
+                    sender: 1u8,
+                    kind: proto.PacketKind.Ack { seq: delivered, via_direct: sut.a.mode is .Direct },
+                }
+                sut.a.on_packet(ack, sut.ep_b, sut.last_ack_via_relay, mut out)
+            },
+            VeinAct.RoamIp => {
+                if sut.a.generation >= 3u64 { fail verify.Refused {} }
+                sut.a.roam_ip(mut out)
+                for ev in out {
+                    if ev is proto.OutAction.SendRelay { pkt } {
+                        match pkt.kind {
+                            proto.PacketKind.PathSwitch { .. } => {
+                                let out_b = Vec.new<proto.OutAction>()
+                                sut.b.on_packet(pkt, sut.ep_a, true, mut out_b)
+                            },
+                            proto.PacketKind.Data { .. } => {
+                                sut.last_pkt = .Some(pkt)
+                                sut.last_via_relay = true
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            VeinAct.DirectTimeout => {
+                let sent = sut.a.next_seq - 1u64
+                let delivered = sut.b.recv_expected - 1u64
+                if !(sut.a.mode is .Direct) || delivered >= sent { fail verify.Refused {} }
+                sut.a.on_tick_timeout(mut out)
+                for ev in out {
+                    match ev {
+                        proto.OutAction.SendDirect { pkt, .. } => {
+                            sut.last_pkt = .Some(pkt)
+                            sut.last_via_relay = false
+                        },
+                        proto.OutAction.SendRelay { pkt } => {
+                            sut.last_pkt = .Some(pkt)
+                            sut.last_via_relay = true
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            VeinAct.Idle => {
+                let sent = sut.a.next_seq - 1u64
+                if sent != 2u64 || sut.a.acked_seq != 2u64 { fail verify.Refused {} }
+            },
+        }
+    }
+
+    fn observe(sut: VeinSut) -> VeinState {
+        VeinState {
+            mode: sut.a.mode,
+            generation: sut.a.generation,
+            sent: sut.a.next_seq - 1u64,
+            delivered: sut.b.recv_expected - 1u64,
+            acked: sut.a.acked_seq,
+            direct_misses: sut.a.direct_misses,
+            stale_upgrade_happened: false,
+        }
+    }
+}

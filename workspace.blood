@@ -1,0 +1,3 @@
+Workspace {
+    members: ["proto", "sim", "wasm_mod", "node"]
+}

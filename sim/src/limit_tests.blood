@@ -1,0 +1,138 @@
+namespace sim
+
+/// 3-Peer P2P Gossip Mesh state: each peer has a knowledge bitmask (bits 0..3 = 4 rumor chunks)
+/// and a connection mode (0=Relay, 1=Direct). Peers are symmetric!
+@derive(Copy, Eq, Hash, Show)
+pub struct MeshPeer {
+    pub rumors: u8,
+    pub direct: bool,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct MeshState {
+    pub p0: MeshPeer,
+    pub p1: MeshPeer,
+    pub p2: MeshPeer,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum MeshAct {
+    Gossip { from: u8, to: u8 },
+    Punch { peer: u8 },
+    DropDirect { peer: u8 },
+}
+
+@derive(Copy)
+pub struct MeshModel {}
+
+priv fn peer_rank(p: MeshPeer) -> u16 {
+    (p.rumors.to_u16() << 1u16) | (if p.direct { 1u16 } else { 0u16 })
+}
+
+impl verify.Named<MeshAct> for MeshModel {
+    fn action_name(_m: MeshModel, a: MeshAct) -> str {
+        match a {
+            MeshAct.Gossip { .. } => "gossip",
+            MeshAct.Punch { .. } => "punch",
+            MeshAct.DropDirect { .. } => "drop_direct",
+        }
+    }
+}
+
+impl verify.Symmetric<MeshState> for MeshModel {
+    fn canonical(_m: MeshModel, s: MeshState) -> MeshState {
+        // Sort the 3 symmetric peers into canonical ascending order (3-element sorting network)
+        let a = s.p0
+        let b = s.p1
+        let c = s.p2
+        if peer_rank(a) > peer_rank(b) { let tmp = a; a = b; b = tmp }
+        if peer_rank(b) > peer_rank(c) { let tmp = b; b = c; c = tmp }
+        if peer_rank(a) > peer_rank(b) { let tmp = a; a = b; b = tmp }
+        MeshState { p0: a, p1: b, p2: c }
+    }
+}
+
+impl verify.Model<MeshState, MeshAct> for MeshModel {
+    fn init(_m: MeshModel, mut out: Vec<MeshState>) {
+        // Each of the 3 peers starts holding its own unique rumor bit (1, 2, 4)
+        out.push(MeshState {
+            p0: MeshPeer { rumors: 1u8, direct: false },
+            p1: MeshPeer { rumors: 2u8, direct: false },
+            p2: MeshPeer { rumors: 4u8, direct: false },
+        })
+    }
+
+    fn actions(_m: MeshModel, s: MeshState, mut out: Vec<MeshAct>) {
+        let peers = [s.p0, s.p1, s.p2]
+        for i in 0u64..3u64 {
+            if !peers[i].direct {
+                out.push(MeshAct.Punch { peer: i.to_u8() })
+            } else {
+                out.push(MeshAct.DropDirect { peer: i.to_u8() })
+            }
+            for j in 0u64..3u64 {
+                if i != j && (peers[i].rumors | peers[j].rumors) != peers[j].rumors {
+                    out.push(MeshAct.Gossip { from: i.to_u8(), to: j.to_u8() })
+                }
+            }
+        }
+    }
+
+    fn step(_m: MeshModel, s: MeshState, a: MeshAct) -> Option<MeshState> {
+        let peers = [s.p0, s.p1, s.p2]
+        match a {
+            MeshAct.Punch { peer } => {
+                let idx = peer.to_u64()
+                if peers[idx].direct { return .None }
+                peers[idx] = MeshPeer { rumors: peers[idx].rumors, direct: true }
+                .Some(MeshState { p0: peers[0u64], p1: peers[1u64], p2: peers[2u64] })
+            },
+            MeshAct.DropDirect { peer } => {
+                let idx = peer.to_u64()
+                if !peers[idx].direct { return .None }
+                peers[idx] = MeshPeer { rumors: peers[idx].rumors, direct: false }
+                .Some(MeshState { p0: peers[0u64], p1: peers[1u64], p2: peers[2u64] })
+            },
+            MeshAct.Gossip { from, to } => {
+                let fi = from.to_u64()
+                let ti = to.to_u64()
+                let merged = peers[fi].rumors | peers[ti].rumors
+                if merged == peers[ti].rumors { return .None }
+                peers[ti] = MeshPeer { rumors: merged, direct: peers[ti].direct }
+                .Some(MeshState { p0: peers[0u64], p1: peers[1u64], p2: peers[2u64] })
+            },
+        }
+    }
+
+    fn check(_m: MeshModel, s: MeshState, mut broken: Vec<verify.FailureId>) {
+        // Every rumor bit originally held by peers must be preserved across the mesh (never lost!)
+        let union = s.p0.rumors | s.p1.rumors | s.p2.rumors
+        if union != 7u8 {
+            broken.push(verify.FailureId.invariant("gossip", .Custom("rumor_lost")))
+        }
+    }
+}
+
+test "limit1: pkg/verify Spec.fold() symmetry compression on 3-peer P2P mesh" {
+    let sp = verify.spec<MeshModel, MeshState, MeshAct>(MeshModel {})
+    let exact = sp.try_explore(.{ name: "mesh_exact", deadlock: false })
+    let folded = sp.fold().try_explore(.{ name: "mesh_folded", deadlock: false })
+
+    let exact_states: u64 = 0u64
+    let folded_states: u64 = 0u64
+    let folded_count: u64 = 0u64
+
+    if exact.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } {
+        exact_states = states
+    }
+    if folded.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, folded: fc, .. } } {
+        folded_states = states
+        folded_count = fc
+    }
+    dbg(exact_states)
+    dbg(folded_states)
+    dbg(folded_count)
+    assert exact_states > 0u64
+    assert folded_states > 0u64
+    assert folded_states < exact_states
+}

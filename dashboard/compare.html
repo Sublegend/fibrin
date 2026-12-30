@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Blood v0.0.26 vs C, Wasm, Node.js, Python — Vein P2P Benchmark</title>
+<style>
+  :root { --radius: 10px; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+    color: var(--foreground, #e5e7eb);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .kpi {
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius);
+    padding: 10px 12px;
+  }
+  .kpi-label {
+    font-size: 10.5px;
+    color: var(--muted-foreground, #a1a1aa);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    margin-bottom: 3px;
+  }
+  .kpi-val { font-size: 16px; font-weight: 800; display: flex; align-items: center; gap: 6px; }
+  .kpi-sub { font-size: 11px; color: var(--muted-foreground, #a1a1aa); font-family: var(--font-mono, monospace); margin-top: 2px; }
+
+  .badge {
+    display: inline-block;
+    font-size: 9.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .b-ok { background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent); color: var(--success, #22c55e); }
+  .b-info { background: color-mix(in srgb, var(--info, #3b82f6) 18%, transparent); color: var(--info, #3b82f6); }
+  .b-warn { background: color-mix(in srgb, var(--warning, #f59e0b) 18%, transparent); color: var(--warning, #f59e0b); }
+  .b-bad { background: color-mix(in srgb, var(--destructive, #ef4444) 18%, transparent); color: var(--destructive, #ef4444); }
+
+  .panel {
+    background: var(--card, #18181b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: var(--radius);
+    padding: 16px;
+  }
+  .panel-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .panel-title { font-size: 14px; font-weight: 700; }
+  .panel-sub { font-size: 11.5px; color: var(--muted-foreground, #a1a1aa); }
+
+  .seg {
+    display: inline-flex;
+    background: var(--secondary, #27272a);
+    border: 1px solid var(--border, #3f3f46);
+    border-radius: 8px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    background: transparent;
+    border: none;
+    color: var(--muted-foreground, #a1a1aa);
+    padding: 4px 10px;
+    font-size: 11.5px;
+    font-weight: 600;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .seg button.active {
+    background: var(--primary, #3b82f6);
+    color: var(--primary-foreground, #ffffff);
+  }
+
+  .bar-list { display: flex; flex-direction: column; gap: 9px; }
+  .bar-item { display: grid; grid-template-columns: 165px 1fr 125px; align-items: center; gap: 10px; }
+  @media (max-width: 600px) {
+    .bar-item { grid-template-columns: 120px 1fr 92px; gap: 6px; }
+  }
+  .bar-name { font-size: 12px; font-weight: 600; display: flex; flex-direction: column; }
+  .bar-tag { font-size: 10px; color: var(--muted-foreground, #a1a1aa); font-weight: 400; font-family: var(--font-mono, monospace); }
+  .bar-track {
+    height: 18px;
+    background: var(--code-background, #09090b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: 6px;
+    overflow: hidden;
+    position: relative;
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 5px;
+    transition: width 0.25s ease;
+  }
+  .bar-num {
+    text-align: right;
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+  @media (max-width: 620px) {
+    .two-col { grid-template-columns: 1fr; }
+  }
+
+  .udp-row { display: flex; flex-direction: column; gap: 9px; }
+  .udp-item { display: flex; flex-direction: column; gap: 4px; }
+  .udp-top { display: flex; justify-content: space-between; font-size: 12px; font-weight: 600; }
+  .udp-top span:last-child { font-family: var(--font-mono, monospace); }
+
+  .pmu-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    font-family: var(--font-mono, monospace);
+    font-size: 11.5px;
+  }
+  .pmu-cell {
+    background: var(--code-background, #09090b);
+    border: 1px solid var(--border, #27272a);
+    border-radius: 7px;
+    padding: 7px 9px;
+  }
+  .pmu-k { font-size: 10px; color: var(--muted-foreground, #a1a1aa); margin-bottom: 2px; }
+  .pmu-v { font-weight: 700; font-size: 12.5px; }
+
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border, #27272a);
+    border-radius: 8px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+  th, td { padding: 7px 9px; border-bottom: 1px solid var(--border, #27272a); text-align: left; }
+  th {
+    background: var(--secondary, #27272a);
+    color: var(--muted-foreground, #a1a1aa);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  td.mono { font-family: var(--font-mono, monospace); }
+  .yes { color: var(--success, #22c55e); font-weight: 700; }
+  .no { color: var(--muted-foreground, #71717a); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <!-- KPI Strip -->
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Blood vs Node (CPU)</div>
+      <div class="kpi-val">3.6x <span class="badge b-ok">FASTER</span></div>
+      <div class="kpi-sub">56ms vs 203ms (2M pkts)</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Blood vs Node (UDP)</div>
+      <div class="kpi-val">3.7x <span class="badge b-ok">REAL I/O</span></div>
+      <div class="kpi-sub">9us vs 35us · 212K pkt/s</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Blood vs Python 3</div>
+      <div class="kpi-val">220x <span class="badge b-ok">FASTER</span></div>
+      <div class="kpi-sub">56ms vs 12,301ms</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Blood Wasm Build</div>
+      <div class="kpi-val">4.9 KB <span class="badge b-info">GZIP</span></div>
+      <div class="kpi-sub">10.3KB raw · beats Node JS</div>
+    </div>
+  </div>
+
+  <!-- Chart 1: 6-Way Head-to-Head CPU Protocol Benchmark -->
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <div class="panel-title">2,000,000 Wire Frames (1M Full 2-Way Vein Round-Trips)</div>
+        <div class="panel-sub">Identical 32B codec + FNV-1a checksum + cap/dedup/ACK FSM on NixOS WSL (checksum=1000001000000)</div>
+      </div>
+      <div class="seg">
+        <button class="active" id="mode-tps">Throughput (M frames/s)</button>
+        <button id="mode-ms">Time (ms, lower = better)</button>
+      </div>
+    </div>
+    <div class="bar-list" id="cpu-bars"></div>
+  </div>
+
+  <!-- Row 2: Real Kernel UDP Race + Blood Profiler PMU Duel -->
+  <div class="two-col">
+    <div class="panel">
+      <div class="panel-head" style="margin-bottom:10px;">
+        <div>
+          <div class="panel-title">Real Linux Kernel UDP Sockets</div>
+          <div class="panel-sub">2,000 real UDP round-trips (4,000 kernel datagrams on 127.0.0.1)</div>
+        </div>
+      </div>
+      <div class="udp-row">
+        <div class="udp-item">
+          <div class="udp-top"><span>Blood Direct UDP (2 hops)</span><span style="color:var(--success,#22c55e)">9 us/RTT · 212K pkt/s</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%; background:var(--success,#22c55e);"></div></div>
+        </div>
+        <div class="udp-item">
+          <div class="udp-top"><span>Blood Relay UDP (4 hops!)</span><span style="color:var(--warning,#f59e0b)">24 us/RTT · ~83K pkt/s</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:39%; background:var(--warning,#f59e0b);"></div></div>
+        </div>
+        <div class="udp-item">
+          <div class="udp-top"><span>Node.js dgram Direct (2 hops)</span><span style="color:var(--info,#3b82f6)">35 us/RTT · 58K pkt/s</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:27%; background:var(--info,#3b82f6);"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head" style="margin-bottom:10px;">
+        <div>
+          <div class="panel-title">Hardware PMU Duel: Blood vs C</div>
+          <div class="panel-sub">Measured via <code>blood profile --against /tmp/vein_c</code> (6x ABBA)</div>
+        </div>
+      </div>
+      <div class="pmu-grid">
+        <div class="pmu-cell">
+          <div class="pmu-k">Instructions/Cycle (IPC)</div>
+          <div class="pmu-v" style="color:var(--success,#22c55e)">2.71 <span style="color:var(--muted-foreground,#a1a1aa);font-weight:400">vs C 2.39</span></div>
+        </div>
+        <div class="pmu-cell">
+          <div class="pmu-k">Peak Memory (RSS)</div>
+          <div class="pmu-v" style="color:var(--success,#22c55e)">1.6 MiB <span style="color:var(--muted-foreground,#a1a1aa);font-weight:400">vs C 1.7 MiB</span></div>
+        </div>
+        <div class="pmu-cell">
+          <div class="pmu-k">Hot-Loop Heap Allocs</div>
+          <div class="pmu-v" style="color:var(--success,#22c55e)">0 <span style="color:var(--muted-foreground,#a1a1aa);font-weight:400">(@budget proved)</span></div>
+        </div>
+        <div class="pmu-cell">
+          <div class="pmu-k">C Speed Lead (unsafe)</div>
+          <div class="pmu-v" style="color:var(--warning,#f59e0b)">1.5x–1.8x <span style="color:var(--muted-foreground,#a1a1aa);font-weight:400">(no checks)</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Matrix: Where Blood Actually Gains -->
+  <div class="panel">
+    <div class="panel-head" style="margin-bottom:10px;">
+      <div>
+        <div class="panel-title">Where Blood Actually Gains (Speed vs. Guarantees)</div>
+        <div class="panel-sub">Same Vein P2P protocol compared across safety, verification, and deployment</div>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Capability / Guarantee</th>
+            <th>C (clang -O3)</th>
+            <th>Blood v0.0.26</th>
+            <th>Node.js (V8)</th>
+            <th>Python 3</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Throughput (2M frames)</td>
+            <td class="mono yes">54.1M/s (37ms)</td>
+            <td class="mono yes">35.7M/s (56ms)</td>
+            <td class="mono">9.9M/s (203ms)</td>
+            <td class="mono">0.16M/s (12.3s)</td>
+          </tr>
+          <tr>
+            <td>Memory &amp; Bounds Safety</td>
+            <td class="no">None (UB/OOB)</td>
+            <td class="yes">Compile + Runtime</td>
+            <td class="yes">GC + Bounds</td>
+            <td class="yes">GC + Bounds</td>
+          </tr>
+          <tr>
+            <td>Zero-Alloc Proof (<code>@budget</code>)</td>
+            <td class="no">Manual audit</td>
+            <td class="yes">Built-in trap gate</td>
+            <td class="no">GC pauses</td>
+            <td class="no">Heavy allocs</td>
+          </tr>
+          <tr>
+            <td>Package Capability Sandbox</td>
+            <td class="no">None</td>
+            <td class="yes">caps: [] enforced</td>
+            <td class="no">Runtime flags only</td>
+            <td class="no">None</td>
+          </tr>
+          <tr>
+            <td>Formal BFS + Liveness + Conformance</td>
+            <td class="no">External (TLA+)</td>
+            <td class="yes">Built-in pkg/verify</td>
+            <td class="no">External</td>
+            <td class="no">External</td>
+          </tr>
+          <tr>
+            <td>Tiny Wasm Output (same code)</td>
+            <td class="mono">Requires emcc/wasi</td>
+            <td class="mono yes">10.3 KB (4.9 KB gz)</td>
+            <td class="no">N/A</td>
+            <td class="no">N/A</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const ROWS = [
+  { name: 'C (clang -O3)', tag: '15.9 KB · unsafe/unchecked', ms: 37, tps: 54.1, color: 'var(--chart-3, #a855f7)' },
+  { name: 'Blood Native (Tuned)', tag: '126 KB · safe + @inline', ms: 56, tps: 35.7, color: 'var(--success, #22c55e)' },
+  { name: 'Blood Native (FSM)', tag: '133 KB · Vec&lt;OutAction&gt;', ms: 110, tps: 18.2, color: 'var(--chart-2, #10b981)' },
+  { name: 'Blood -> Wasm (in Node)', tag: '10.3 KB / 4.9 KB gz', ms: 185, tps: 10.8, color: 'var(--info, #3b82f6)' },
+  { name: 'Node.js (V8 JS)', tag: 'JS JIT + BigInt', ms: 203, tps: 9.9, color: 'var(--warning, #f59e0b)' },
+  { name: 'Python 3', tag: 'CPython struct loop', ms: 12301, tps: 0.16, color: 'var(--destructive, #ef4444)' },
+];
+
+let mode = 'tps';
+
+function renderBars() {
+  const el = document.getElementById('cpu-bars');
+  const maxTps = 54.1;
+  const maxMs = 250; // Cap visual bar for ms so Python doesn't squash everyone else to 1px
+  el.innerHTML = ROWS.map(r => {
+    const pct = mode === 'tps'
+      ? Math.max(1.5, Math.round((r.tps / maxTps) * 100))
+      : Math.min(100, Math.max(4, Math.round((r.ms / maxMs) * 100)));
+    const label = mode === 'tps'
+      ? `${r.tps.toFixed(r.tps < 1 ? 2 : 1)}M / s`
+      : (r.ms > 1000 ? `${(r.ms / 1000).toFixed(1)}s (off-scale)` : `${r.ms} ms`);
+    return `
+      <div class="bar-item">
+        <div class="bar-name">${r.name}<span class="bar-tag">${r.tag}</span></div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%; background:${r.color};"></div></div>
+        <div class="bar-num">${label}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+document.getElementById('mode-tps').addEventListener('click', () => {
+  mode = 'tps';
+  document.getElementById('mode-tps').classList.add('active');
+  document.getElementById('mode-ms').classList.remove('active');
+  renderBars();
+});
+document.getElementById('mode-ms').addEventListener('click', () => {
+  mode = 'ms';
+  document.getElementById('mode-ms').classList.add('active');
+  document.getElementById('mode-tps').classList.remove('active');
+  renderBars();
+});
+
+renderBars();
+</script>
+</body>
+</html>

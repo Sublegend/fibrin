@@ -1,0 +1,167 @@
+namespace sim
+
+test "stage2: all 4 NAT/roaming/capability scenarios succeed cleanly" {
+    let s1 = run_easy_nat_scenario()
+    assert s1.upgraded_direct
+    assert s1.relay_delivered == 1u64
+    assert s1.direct_delivered == 3u64
+
+    let s2 = run_symmetric_nat_scenario()
+    assert s2.upgraded_direct
+    assert s2.nat_drops > 0u64
+    assert s2.direct_delivered == 2u64
+
+    let s3 = run_roaming_scenario()
+    assert s3.upgraded_direct
+    assert s3.relay_delivered == 1u64
+    assert s3.direct_delivered == 2u64
+
+    let s4 = run_capability_scenario()
+    assert s4.cap_denials == 1u64
+    assert s4.direct_delivered == 2u64
+}
+
+/// Property-based fuzz test hammering random sequences of Easy/Symmetric NATs,
+/// packet drops, duplicates, timeouts, IP roams, and unauthorized capability probes.
+test "stage2: fuzz chaos NAT & roaming invariants" (seed: u64, mut t: std.Tape) {
+    let caps = proto.cap_bit(proto.Capability.ReadStatus) | proto.cap_bit(proto.Capability.SendMessage)
+    let a = proto.Peer.new(0u8, caps)
+    let b = proto.Peer.new(1u8, caps)
+    let ep_a = proto.Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16)
+    let ep_b = proto.Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16)
+
+    let steps = 12u64 + t.pick(25u64)
+    let nonce: u64 = 1000u64 + seed
+    let last_data: Option<proto.Packet> = .None
+    let last_via_relay = true
+
+    for _ in 0u64..steps {
+        let choice = t.pick(7u64)
+        let out_a = Vec.new<proto.OutAction>()
+        let out_b = Vec.new<proto.OutAction>()
+        match choice {
+            0u64 => {
+                // Send next message if no unacked in-flight
+                if !a.has_inflight {
+                    let _ = a.send_data(t.draw<u64>(), proto.Capability.SendMessage, mut out_a)
+                    for ev in out_a {
+                        match ev {
+                            proto.OutAction.SendDirect { pkt, .. } => {
+                                last_data = .Some(pkt)
+                                last_via_relay = false
+                            },
+                            proto.OutAction.SendRelay { pkt } => {
+                                last_data = .Some(pkt)
+                                last_via_relay = true
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            1u64 => {
+                // Deliver in-flight (or duplicate!) data to Peer B
+                if last_data is .Some(pkt) {
+                    b.on_packet(pkt, ep_a, last_via_relay, mut out_b)
+                    for ev in out_b {
+                        match ev {
+                            proto.OutAction.SendDirect { pkt: ack, .. } => {
+                                // 50% chance direct ACK arrives, 50% dropped by chaos
+                                if t.bool() {
+                                    out_a.clear()
+                                    a.on_packet(ack, ep_b, false, mut out_a)
+                                }
+                            },
+                            proto.OutAction.SendRelay { pkt: ack } => {
+                                out_a.clear()
+                                a.on_packet(ack, ep_b, true, mut out_a)
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            2u64 => {
+                // Background hole-punch attempt
+                nonce = nonce + 1u64
+                a.start_probe(ep_b, nonce, mut out_a)
+                if t.bool() && out_a.len() > 0u64 {
+                    if out_a[0u64] is proto.OutAction.SendDirect { pkt: pr, .. } {
+                        b.on_packet(pr, ep_a, false, mut out_b)
+                        if t.bool() && out_b.len() > 0u64 {
+                            if out_b[0u64] is proto.OutAction.SendDirect { pkt: pa, .. } {
+                                out_a.clear()
+                                a.on_packet(pa, ep_b, false, mut out_a)
+                            }
+                        }
+                    }
+                }
+            },
+            3u64 => {
+                // Mid-stream IP roam!
+                a.roam_ip(mut out_a)
+                for ev in out_a {
+                    if ev is proto.OutAction.SendRelay { pkt } {
+                        match pkt.kind {
+                            proto.PacketKind.Data { .. } => {
+                                last_data = .Some(pkt)
+                                last_via_relay = true
+                            },
+                            _ => {
+                                b.on_packet(pkt, ep_a, true, mut out_b)
+                            },
+                        }
+                    }
+                }
+            },
+            4u64 => {
+                // Direct timeout / retransmit
+                a.on_tick_timeout(mut out_a)
+                for ev in out_a {
+                    match ev {
+                        proto.OutAction.SendDirect { pkt, .. } => {
+                            last_data = .Some(pkt)
+                            last_via_relay = false
+                        },
+                        proto.OutAction.SendRelay { pkt } => {
+                            last_data = .Some(pkt)
+                            last_via_relay = true
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            5u64 => {
+                // Inject stale generation PunchAck — must NEVER upgrade Peer A!
+                if a.generation > 1u64 && !(a.mode is .Direct) {
+                    let stale = proto.Packet {
+                        sender: 1u8,
+                        kind: proto.PacketKind.PunchAck { nonce, generation: a.generation - 1u64 },
+                    }
+                    a.on_packet(stale, ep_b, false, mut out_a)
+                    assert !(a.mode is .Direct)
+                }
+            },
+            _ => {
+                // Inject unauthorized AdminExec packet — must ALWAYS be denied!
+                let prev_recv = b.recv_expected
+                let evil = proto.Packet {
+                    sender: 0u8,
+                    kind: proto.PacketKind.Data { seq: prev_recv, payload_id: 999u64, cap: proto.Capability.AdminExec },
+                }
+                b.on_packet(evil, ep_a, t.bool(), mut out_b)
+                assert b.recv_expected == prev_recv
+            },
+        }
+
+        // Core protocol invariants MUST hold after EVERY single chaos step:
+        let sent = a.next_seq - 1u64
+        let delivered = b.recv_expected - 1u64
+        assert delivered <= sent
+        assert a.acked_seq <= delivered
+        assert b.relay_deliveries + b.direct_deliveries == delivered
+        if a.mode is .Direct {
+            assert a.direct_misses < 2u64
+        }
+    }
+}

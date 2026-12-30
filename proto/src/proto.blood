@@ -1,0 +1,678 @@
+namespace proto
+
+/// Capability bit flags enforced both on the wire and via Blood `needs` services.
+@derive(Copy, Eq, Hash, Show)
+pub enum Capability {
+    ReadStatus,
+    SendMessage,
+    AdminExec,
+}
+
+pub fn cap_bit(c: Capability) -> u8 {
+    match c {
+        Capability.ReadStatus => 1u8,
+        Capability.SendMessage => 2u8,
+        Capability.AdminExec => 4u8,
+    }
+}
+
+pub fn has_cap(mask: u8, c: Capability) -> bool {
+    let bit = cap_bit(c)
+    (mask & bit) != 0u8
+}
+
+pub fn cap_to_u8(c: Capability) -> u8 {
+    match c {
+        Capability.ReadStatus => 0u8,
+        Capability.SendMessage => 1u8,
+        Capability.AdminExec => 2u8,
+    }
+}
+
+pub fn cap_from_u8(v: u8) -> Capability fails { DecodeError } {
+    match v {
+        0u8 => Capability.ReadStatus,
+        1u8 => Capability.SendMessage,
+        2u8 => Capability.AdminExec,
+        _ => fail DecodeError.BadCapability { raw: v },
+    }
+}
+
+/// Compiler-checked capability services: a handler with `needs { ReadStatusCap }`
+/// is statically proven incapable of invoking `AdminExecCap` or host OS effects.
+pub service ReadStatusCap {
+    fn read_status(payload_id: u64) -> u64;
+}
+
+pub service SendMessageCap {
+    fn deliver_message(seq: u64, payload_id: u64) -> u64;
+}
+
+pub service AdminExecCap {
+    fn exec_admin(payload_id: u64) -> u64;
+}
+
+/// Network endpoint (IPv4 packed as u32 + UDP port).
+@derive(Copy, Eq, Hash, Show)
+pub struct Endpoint {
+    pub ip: u32,
+    pub port: u16,
+}
+
+pub fn Endpoint.new(a: u8, b: u8, c: u8, d: u8, port: u16) -> Endpoint {
+    let ip: u32 = (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+    Endpoint { ip, port }
+}
+
+pub fn Endpoint.format(ep: Endpoint) -> str {
+    let a = (ep.ip >> 24u32) & 255u32
+    let b = (ep.ip >> 16u32) & 255u32
+    let c = (ep.ip >> 8u32) & 255u32
+    let d = ep.ip & 255u32
+    "$a.$b.$c.$d:${ep.port}"
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PathMode {
+    Relay,
+    Probing,
+    Direct,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PacketKind {
+    Data { seq: u64, payload_id: u64, cap: Capability },
+    Ack { seq: u64, via_direct: bool },
+    PunchProbe { nonce: u64, generation: u64 },
+    PunchAck { nonce: u64, generation: u64 },
+    PathSwitch { generation: u64 },
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Packet {
+    pub sender: u8,
+    pub kind: PacketKind,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DecodeError {
+    TooShort { len: u64 },
+    BadMagic,
+    BadVersion { ver: u8 },
+    BadKind { raw: u8 },
+    BadCapability { raw: u8 },
+    BadChecksum { expected: u32, got: u32 },
+}
+
+/// Simple deterministic 32-bit FNV-1a checksum over header + payload bytes.
+@inline(always)
+@overflow(wrap)
+pub fn checksum32(data: [u8]) -> u32 {
+    let h: u32 = 2166136261u32
+    for b in data {
+        h = (h ^ b.to_u32()) * 16777619u32
+    }
+    h
+}
+
+/// Wire format (fixed 32 bytes):
+/// [0..2]  magic "VE" (0x56, 0x45)
+/// [2]     version = 1
+/// [3]     sender id
+/// [4]     kind tag (0=Data, 1=Ack, 2=PunchProbe, 3=PunchAck, 4=PathSwitch)
+/// [5]     aux byte (cap or via_direct)
+/// [6..8]  reserved (0)
+/// [8..16] field_a (seq / nonce / generation)
+/// [16..24] field_b (payload_id / generation / 0)
+/// [24..28] reserved (0)
+/// [28..32] checksum32 of bytes [0..28]
+/// Zero-allocation encoder: writes the 32-byte Vein frame directly into `out` (`out.len() >= 32`).
+@inline(always)
+@overflow(wrap)
+pub fn encode_packet_into(pkt: Packet, mut out: [u8]) requires out.len() >= 32u64 {
+    out[0u64] = 86u8 // 'V'
+    out[1u64] = 69u8 // 'E'
+    out[2u64] = 1u8  // version
+    out[3u64] = pkt.sender
+    let tag: u8 = 0u8
+    let aux: u8 = 0u8
+    let fa: u64 = 0u64
+    let fb: u64 = 0u64
+    match pkt.kind {
+        PacketKind.Data { seq, payload_id, cap } => {
+            tag = 0u8
+            aux = cap_to_u8(cap)
+            fa = seq
+            fb = payload_id
+        },
+        PacketKind.Ack { seq, via_direct } => {
+            tag = 1u8
+            aux = if via_direct { 1u8 } else { 0u8 }
+            fa = seq
+        },
+        PacketKind.PunchProbe { nonce, generation } => {
+            tag = 2u8
+            fa = nonce
+            fb = generation
+        },
+        PacketKind.PunchAck { nonce, generation } => {
+            tag = 3u8
+            fa = nonce
+            fb = generation
+        },
+        PacketKind.PathSwitch { generation } => {
+            tag = 4u8
+            fa = generation
+        },
+    }
+    out[4u64] = tag
+    out[5u64] = aux
+    out[6u64] = 0u8
+    out[7u64] = 0u8
+    write_u64_be(mut out, 8u64, fa)
+    write_u64_be(mut out, 16u64, fb)
+    out[24u64] = 0u8
+    out[25u64] = 0u8
+    out[26u64] = 0u8
+    out[27u64] = 0u8
+    let csum = checksum32(out[0u64..28u64])
+    write_u32_be(mut out, 28u64, csum)
+}
+
+@inline(always)
+priv fn write_u32_be(mut buf: [u8], off: u64, v: u32) {
+    buf[off] = ((v >> 24u32) & 255u32).to_u8()
+    buf[off + 1u64] = ((v >> 16u32) & 255u32).to_u8()
+    buf[off + 2u64] = ((v >> 8u32) & 255u32).to_u8()
+    buf[off + 3u64] = (v & 255u32).to_u8()
+}
+
+@inline(always)
+priv fn write_u64_be(mut buf: [u8], off: u64, v: u64) {
+    write_u32_be(mut buf, off, (v >> 32u64).to_u32())
+    write_u32_be(mut buf, off + 4u64, (v & 4294967295u64).to_u32())
+}
+
+pub fn encode_packet(pkt: Packet) -> Vec<u8> {
+    let raw = Vec.filled<u8>(32u64, 0u8)
+    encode_packet_into(pkt, mut raw.items.slice_mut(0u64, 32u64))
+    raw
+}
+
+@inline(always)
+priv fn read_u32_be(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24u32)
+        | (buf[off + 1u64].to_u32() << 16u32)
+        | (buf[off + 2u64].to_u32() << 8u32)
+        | buf[off + 3u64].to_u32()
+}
+
+@inline(always)
+priv fn read_u64_be(buf: [u8], off: u64) -> u64 {
+    let hi = read_u32_be(buf, off).to_u64()
+    let lo = read_u32_be(buf, off + 4u64).to_u64()
+    (hi << 32u64) | lo
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn decode_packet(raw: [u8]) -> Packet fails { DecodeError } {
+    if raw.len() < 32u64 {
+        fail DecodeError.TooShort { len: raw.len() }
+    }
+    if raw[0u64] != 86u8 || raw[1u64] != 69u8 {
+        fail DecodeError.BadMagic
+    }
+    let ver = raw[2u64]
+    if ver != 1u8 {
+        fail DecodeError.BadVersion { ver }
+    }
+    let expected = checksum32(raw[0u64..28u64])
+    let got = read_u32_be(raw, 28u64)
+    if expected != got {
+        fail DecodeError.BadChecksum { expected, got }
+    }
+    let sender = raw[3u64]
+    let tag = raw[4u64]
+    let aux = raw[5u64]
+    let field_a = read_u64_be(raw, 8u64)
+    let field_b = read_u64_be(raw, 16u64)
+    let kind = match tag {
+        0u8 => {
+            let cap = cap_from_u8(aux)?
+            PacketKind.Data { seq: field_a, payload_id: field_b, cap }
+        },
+        1u8 => PacketKind.Ack { seq: field_a, via_direct: aux != 0u8 },
+        2u8 => PacketKind.PunchProbe { nonce: field_a, generation: field_b },
+        3u8 => PacketKind.PunchAck { nonce: field_a, generation: field_b },
+        4u8 => PacketKind.PathSwitch { generation: field_a },
+        _ => fail DecodeError.BadKind { raw: tag },
+    }
+    Packet { sender, kind }
+}
+
+/// Output actions emitted by the pure `Peer` state machine.
+@derive(Copy, Eq, Show)
+pub enum OutAction {
+    SendRelay { pkt: Packet },
+    SendDirect { target: Endpoint, pkt: Packet },
+    Delivered { seq: u64, payload_id: u64, cap: Capability },
+    CapabilityDenied { seq: u64, cap: Capability },
+    UpgradedToDirect { peer_ep: Endpoint, generation: u64 },
+    FellBackToRelay { generation: u64 },
+}
+
+/// Pure, zero-IO Vein peer connection state machine.
+/// Supports instant Relay messaging, background UDP hole-punching,
+/// lossless Relay <-> Direct hot-swap, mid-stream IP roaming, and capability checks.
+@derive(Eq, Hash, Show)
+pub struct Peer {
+    pub id: u8,
+    pub mode: PathMode,
+    pub generation: u64,
+    pub remote_gen: u64,
+    pub granted_caps: u8,
+    pub next_seq: u64,
+    pub acked_seq: u64,
+    pub pending_payload: u64,
+    pub pending_cap: Capability,
+    pub has_inflight: bool,
+    pub recv_expected: u64,
+    pub direct_endpoint: Option<Endpoint>,
+    pub probe_nonce: u64,
+    pub direct_misses: u64,
+    pub direct_deliveries: u64,
+    pub relay_deliveries: u64,
+    pub rejected_caps: u64,
+}
+
+pub fn Peer.new(id: u8, granted_caps: u8) -> Peer {
+    Peer {
+        id,
+        mode: PathMode.Relay,
+        generation: 1u64,
+        remote_gen: 1u64,
+        granted_caps,
+        next_seq: 1u64,
+        acked_seq: 0u64,
+        pending_payload: 0u64,
+        pending_cap: Capability.SendMessage,
+        has_inflight: false,
+        recv_expected: 1u64,
+        direct_endpoint: .None,
+        probe_nonce: 0u64,
+        direct_misses: 0u64,
+        direct_deliveries: 0u64,
+        relay_deliveries: 0u64,
+        rejected_caps: 0u64,
+    }
+}
+
+/// Send an application message. Always succeeds immediately: uses Direct if
+/// verified, otherwise sends over Relay with zero wait time.
+pub fn Peer.send_data(mut p: Peer, payload_id: u64, cap: Capability, mut out: Vec<OutAction>) -> u64 {
+    let seq = p.next_seq
+    p.next_seq = p.next_seq + 1u64
+    p.pending_payload = payload_id
+    p.pending_cap = cap
+    p.has_inflight = true
+    let pkt = Packet {
+        sender: p.id,
+        kind: PacketKind.Data { seq, payload_id, cap },
+    }
+    match (p.mode, p.direct_endpoint) {
+        (PathMode.Direct, .Some(ep)) => out.push(OutAction.SendDirect { target: ep, pkt }),
+        _ => out.push(OutAction.SendRelay { pkt }),
+    }
+    seq
+}
+
+/// Begin background UDP hole-punching toward `target` without interrupting Relay traffic.
+pub fn Peer.start_probe(mut p: Peer, target: Endpoint, nonce: u64, mut out: Vec<OutAction>) {
+    p.probe_nonce = nonce
+    if p.mode is .Relay {
+        p.mode = PathMode.Probing
+    }
+    let pkt = Packet {
+        sender: p.id,
+        kind: PacketKind.PunchProbe { nonce, generation: p.generation },
+    }
+    out.push(OutAction.SendDirect { target, pkt })
+}
+
+/// Local network changed (e.g. Wi-Fi -> 5G): bump generation, invalidate stale
+/// Direct endpoint immediately, keep flowing over Relay, and notify peer.
+pub fn Peer.roam_ip(mut p: Peer, mut out: Vec<OutAction>) {
+    p.generation = p.generation + 1u64
+    let was_direct = p.mode is .Direct
+    p.mode = PathMode.Relay
+    p.direct_endpoint = .None
+    p.direct_misses = 0u64
+    p.probe_nonce = 0u64
+    if was_direct {
+        out.push(OutAction.FellBackToRelay { generation: p.generation })
+    }
+    let pkt = Packet {
+        sender: p.id,
+        kind: PacketKind.PathSwitch { generation: p.generation },
+    }
+    out.push(OutAction.SendRelay { pkt })
+    // Immediately rescue any in-flight packet via Relay so roaming is lossless.
+    if p.has_inflight && p.acked_seq + 1u64 < p.next_seq {
+        let rescue = Packet {
+            sender: p.id,
+            kind: PacketKind.Data {
+                seq: p.acked_seq + 1u64,
+                payload_id: p.pending_payload,
+                cap: p.pending_cap,
+            },
+        }
+        out.push(OutAction.SendRelay { pkt: rescue })
+    }
+}
+
+/// Timeout tick when an expected Direct ACK hasn't arrived. After 2 misses,
+/// seamlessly demotes Direct -> Relay and retransmits unacked data.
+pub fn Peer.on_tick_timeout(mut p: Peer, mut out: Vec<OutAction>) {
+    if p.mode is .Direct {
+        p.direct_misses = p.direct_misses + 1u64
+        if p.direct_misses >= 2u64 {
+            p.mode = PathMode.Relay
+            p.direct_endpoint = .None
+            p.direct_misses = 0u64
+            out.push(OutAction.FellBackToRelay { generation: p.generation })
+        }
+    }
+    if p.has_inflight && p.acked_seq + 1u64 < p.next_seq {
+        let seq = p.acked_seq + 1u64
+        let pkt = Packet {
+            sender: p.id,
+            kind: PacketKind.Data {
+                seq,
+                payload_id: p.pending_payload,
+                cap: p.pending_cap,
+            },
+        }
+        match (p.mode, p.direct_endpoint) {
+            (PathMode.Direct, .Some(ep)) => out.push(OutAction.SendDirect { target: ep, pkt }),
+            _ => out.push(OutAction.SendRelay { pkt }),
+        }
+    }
+}
+
+/// Process an incoming packet from `from_ep` (either via Relay or Direct UDP).
+pub fn Peer.on_packet(mut p: Peer, pkt: Packet, from_ep: Endpoint, via_relay: bool, mut out: Vec<OutAction>) {
+    match pkt.kind {
+        PacketKind.PunchProbe { nonce, generation } => {
+            // Only reply directly if probe arrived directly (proving NAT pinhole)
+            // and matches at least the latest known remote generation.
+            if !via_relay && generation >= p.remote_gen {
+                p.remote_gen = generation
+                let reply = Packet {
+                    sender: p.id,
+                    kind: PacketKind.PunchAck { nonce, generation },
+                }
+                out.push(OutAction.SendDirect { target: from_ep, pkt: reply })
+            }
+        },
+        PacketKind.PunchAck { nonce, generation } => {
+            // Upgrade to Direct only if this ACK matches our CURRENT generation and probe nonce.
+            if !via_relay && generation == p.generation && nonce == p.probe_nonce && nonce != 0u64 {
+                let already_direct = p.mode is .Direct
+                p.mode = PathMode.Direct
+                p.direct_endpoint = .Some(from_ep)
+                p.direct_misses = 0u64
+                if !already_direct {
+                    out.push(OutAction.UpgradedToDirect { peer_ep: from_ep, generation })
+                }
+            }
+        },
+        PacketKind.PathSwitch { generation } => {
+            // Peer roamed to a new IP; invalidate our cached Direct path to them.
+            if generation > p.remote_gen {
+                p.remote_gen = generation
+                if p.mode is .Direct {
+                    p.mode = PathMode.Relay
+                    p.direct_endpoint = .None
+                    p.direct_misses = 0u64
+                    out.push(OutAction.FellBackToRelay { generation: p.generation })
+                }
+            }
+        },
+        PacketKind.Data { seq, payload_id, cap } => {
+            if !has_cap(p.granted_caps, cap) {
+                p.rejected_caps = p.rejected_caps + 1u64
+                out.push(OutAction.CapabilityDenied { seq, cap })
+                return
+            }
+            if seq == p.recv_expected {
+                p.recv_expected = p.recv_expected + 1u64
+                if via_relay {
+                    p.relay_deliveries = p.relay_deliveries + 1u64
+                } else {
+                    p.direct_deliveries = p.direct_deliveries + 1u64
+                }
+                out.push(OutAction.Delivered { seq, payload_id, cap })
+            }
+            // Always ACK current or duplicate seq (never deliver duplicates twice!).
+            if seq < p.recv_expected {
+                let ack = Packet {
+                    sender: p.id,
+                    kind: PacketKind.Ack { seq, via_direct: !via_relay },
+                }
+                if !via_relay {
+                    out.push(OutAction.SendDirect { target: from_ep, pkt: ack })
+                } else {
+                    out.push(OutAction.SendRelay { pkt: ack })
+                }
+            }
+        },
+        PacketKind.Ack { seq, via_direct } => {
+            if seq > p.acked_seq && seq < p.next_seq {
+                p.acked_seq = seq
+                if p.acked_seq + 1u64 == p.next_seq {
+                    p.has_inflight = false
+                }
+            }
+            if via_direct {
+                p.direct_misses = 0u64
+            }
+        },
+    }
+}
+
+/// Compiler-checked capability dispatch helpers:
+/// Each handler only requests the single capability service it is authorized to use.
+pub fn dispatch_read_status(payload_id: u64) -> u64 needs { ReadStatusCap } {
+    ReadStatusCap.read_status(payload_id)
+}
+
+pub fn dispatch_send_message(seq: u64, payload_id: u64) -> u64 needs { SendMessageCap } {
+    SendMessageCap.deliver_message(seq, payload_id)
+}
+
+pub fn dispatch_admin_exec(payload_id: u64) -> u64 needs { AdminExecCap } {
+    AdminExecCap.exec_admin(payload_id)
+}
+
+/// Zero-allocation hot-path workload: encode 32B Vein Data frame -> decode + checksum ->
+/// Peer B state-machine delivery + cap check -> encode 32B Ack -> decode -> Peer A ACK.
+/// Used for `@budget(max_heap_allocs: 0)` proofs, `blood bench`, Wasm export, and C/Node/Python comparison!
+@overflow(wrap)
+pub fn hot_workload(iterations: u64) -> u64 {
+    let caps = cap_bit(Capability.ReadStatus) | cap_bit(Capability.SendMessage)
+    let a = Peer.new(0u8, caps)
+    let b = Peer.new(1u8, caps)
+    let ep_a = Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16)
+    let ep_b = Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16)
+
+    // Pre-allocate small action scratch buffers ONCE outside the hot loop.
+    let out_a = Vec.with_capacity<OutAction>(4u64)
+    let out_b = Vec.with_capacity<OutAction>(4u64)
+    let wire = [0u8; 32]
+
+    // Establish Direct mode
+    a.start_probe(ep_b, 777u64, mut out_a)
+    if out_a.len() > 0u64 {
+        if out_a[0u64] is OutAction.SendDirect { pkt: pr, .. } {
+            b.on_packet(pr, ep_a, false, mut out_b)
+            if out_b.len() > 0u64 {
+                if out_b[0u64] is OutAction.SendDirect { pkt: pa, .. } {
+                    out_a.clear()
+                    a.on_packet(pa, ep_b, false, mut out_a)
+                }
+            }
+        }
+    }
+
+    hot_loop_zero_alloc(iterations, mut a, mut b, ep_a, ep_b, mut out_a, mut out_b, mut wire)
+}
+
+@overflow(wrap)
+pub fn hot_loop_zero_alloc(
+    iterations: u64,
+    mut a: Peer,
+    mut b: Peer,
+    ep_a: Endpoint,
+    ep_b: Endpoint,
+    mut out_a: Vec<OutAction>,
+    mut out_b: Vec<OutAction>,
+    mut wire: [u8; 32],
+) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0u64..iterations {
+        out_a.clear()
+        let payload = i * 2654435761u64 + 17u64
+        let _ = a.send_data(payload, Capability.SendMessage, mut out_a)
+        if out_a.len() > 0u64 {
+            if out_a[0u64] is OutAction.SendDirect { pkt: dp, .. } {
+                encode_packet_into(dp, mut wire[0u64..32u64])
+                match try decode_packet(wire[0u64..32u64]) {
+                    .Ok(rx_pkt) => {
+                        out_b.clear()
+                        b.on_packet(rx_pkt, ep_a, false, mut out_b)
+                        if out_b.len() >= 2u64 {
+                            if out_b[1u64] is OutAction.SendDirect { pkt: ap, .. } {
+                                encode_packet_into(ap, mut wire[0u64..32u64])
+                                match try decode_packet(wire[0u64..32u64]) {
+                                    .Ok(rx_ack) => {
+                                        out_a.clear()
+                                        a.on_packet(rx_ack, ep_b, false, mut out_a)
+                                        acc = acc + a.acked_seq + b.direct_deliveries
+                                    },
+                                    .Err(_) => {},
+                                }
+                            }
+                        }
+                    },
+                    .Err(_) => {},
+                }
+            }
+        }
+    }
+    acc
+}
+
+/// Tuned fast-path workload: same 32B Vein encode/checksum/decode + Peer cap/dedup/ACK
+/// state transitions without intermediate `Vec<OutAction>` buffering per packet.
+/// Still 100% memory-safe, bounds-checked, and `caps: []` in Blood!
+@overflow(wrap)
+pub fn hot_workload_fast(iterations: u64) -> u64 {
+    let caps = cap_bit(Capability.ReadStatus) | cap_bit(Capability.SendMessage)
+    let a = Peer.new(0u8, caps)
+    let b = Peer.new(1u8, caps)
+    let wire = [0u8; 32]
+    let acc: u64 = 0u64
+
+    for i in 0u64..iterations {
+        let seq = a.next_seq
+        a.next_seq = seq + 1u64
+        let payload = i * 2654435761u64 + 17u64
+        let dp = Packet { sender: a.id, kind: PacketKind.Data { seq, payload_id: payload, cap: Capability.SendMessage } }
+        encode_packet_into(dp, mut wire[0u64..32u64])
+        // Honest benchmark barrier: prevents LLVM from folding encode->decode away!
+        wire[8u64] = wire[8u64].black_box()
+        wire[28u64] = wire[28u64].black_box()
+        match try decode_packet(wire[0u64..32u64]) {
+            .Ok(rx_pkt) => {
+                if rx_pkt.kind is PacketKind.Data { seq: rseq, cap, .. } {
+                    if has_cap(b.granted_caps, cap) && rseq == b.recv_expected {
+                        b.recv_expected = b.recv_expected + 1u64
+                        b.direct_deliveries = b.direct_deliveries + 1u64
+                        let ap = Packet { sender: b.id, kind: PacketKind.Ack { seq: rseq, via_direct: true } }
+                        encode_packet_into(ap, mut wire[0u64..32u64])
+                        wire[8u64] = wire[8u64].black_box()
+                        wire[28u64] = wire[28u64].black_box()
+                        match try decode_packet(wire[0u64..32u64]) {
+                            .Ok(rx_ack) => {
+                                if rx_ack.kind is PacketKind.Ack { seq: aseq, .. } {
+                                    if aseq > a.acked_seq && aseq < a.next_seq {
+                                        a.acked_seq = aseq
+                                    }
+                                    a.direct_misses = 0u64
+                                    acc = acc + a.acked_seq + b.direct_deliveries
+                                }
+                            },
+                            .Err(_) => {},
+                        }
+                    }
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    acc
+}
+
+/// Built-in `blood bench` benchmark: pure 32-byte wire encode + checksum + decode.
+pub fn bench_wire_codec_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let wire = [0u8; 32]
+    let acc: u64 = 0u64
+    let seq: u64 = 1u64
+    while b.step() {
+        let pkt = Packet {
+            sender: 0u8,
+            kind: PacketKind.Data { seq, payload_id: seq * 31u64, cap: Capability.SendMessage },
+        }
+        encode_packet_into(pkt, mut wire[0u64..32u64])
+        match try decode_packet(wire[0u64..32u64]) {
+            .Ok(decoded) => {
+                if decoded.kind is PacketKind.Data { payload_id, .. } {
+                    acc = acc.wrapping_add(payload_id)
+                }
+            },
+            .Err(_) => {},
+        }
+        seq = seq.wrapping_add(1u64)
+    }
+    acc
+}
+
+/// Built-in `blood bench` benchmark: full Direct UDP Data + Ack encode/decode + Peer FSM round-trip.
+pub fn bench_peer_full_roundtrip(mut b: std.perf.Bencher) -> u64 {
+    let caps = cap_bit(Capability.ReadStatus) | cap_bit(Capability.SendMessage)
+    let pa = Peer.new(0u8, caps)
+    let pb = Peer.new(1u8, caps)
+    let ep_a = Endpoint.new(203u8, 0u8, 113u8, 10u8, 41000u16)
+    let ep_b = Endpoint.new(198u8, 51u8, 100u8, 20u8, 52000u16)
+    let out_a = Vec.with_capacity<OutAction>(4u64)
+    let out_b = Vec.with_capacity<OutAction>(4u64)
+    let wire = [0u8; 32]
+
+    pa.start_probe(ep_b, 777u64, mut out_a)
+    if out_a[0u64] is OutAction.SendDirect { pkt: pr, .. } {
+        pb.on_packet(pr, ep_a, false, mut out_b)
+        if out_b[0u64] is OutAction.SendDirect { pkt: pa_ack, .. } {
+            out_a.clear()
+            pa.on_packet(pa_ack, ep_b, false, mut out_a)
+        }
+    }
+
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while b.step() {
+        acc = acc.wrapping_add(hot_loop_zero_alloc(1u64, mut pa, mut pb, ep_a, ep_b, mut out_a, mut out_b, mut wire))
+        i = i.wrapping_add(1u64)
+    }
+    acc
+}

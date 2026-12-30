@@ -1,0 +1,67 @@
+namespace sim
+
+pub fn main() -> () needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    // Run live formal verification stats via pkg/verify!
+    let sp = verify.spec<VeinModel, VeinState, VeinAct>(VeinModel {})
+    let explored = sp.try_explore(.{ name: "vein_hotswap", deadlock: true })
+    let bfs_states: u64 = 0u64
+    let bfs_edges: u64 = 0u64
+    let bfs_depth: u64 = 0u64
+    let bfs_proved = match explored.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            bfs_states = states
+            bfs_edges = edges
+            bfs_depth = depth.to_u64()
+            true
+        },
+        _ => false,
+    }
+
+    let liveness_proof = sp.try_liveness(explored.space, .{ name: "vein_hotswap_liveness" })
+    let liveness_proved = liveness_proof is .Proved { .. }
+
+    let sut = VeinSut.new()
+    let conform_proof = sp.try_conform(explored.space, mut sut, .{ name: "vein_real_peer_conform" })
+    let conform_proved = conform_proof is .Proved { .. }
+
+    let stale_bug = verify.spec<VeinModel, VeinState, VeinAct>(VeinModel { bug_accept_stale_punch: true })
+        .try_explore(.{ name: "mutant_stale", deadlock: true }).verdict
+    let dup_bug = verify.spec<VeinModel, VeinState, VeinAct>(VeinModel { bug_double_deliver: true })
+        .try_explore(.{ name: "mutant_dup", deadlock: true }).verdict
+    let mutants_caught: u64 = (if stale_bug is .Violated { .. } { 1u64 } else { 0u64 })
+        + (if dup_bug is .Violated { .. } { 1u64 } else { 0u64 })
+
+    let proof = ProofSummary {
+        bfs_states,
+        bfs_edges,
+        bfs_depth,
+        bfs_proved,
+        liveness_proved,
+        conform_proved,
+        mutants_caught,
+        mutants_total: 2u64,
+        codec_trials: 300u64,
+        proto_caps: "caps: [] (zero OS/Net/Fs/Clock/Random)",
+    }
+
+    let scenarios = Vec.new<ScenarioSummary>()
+    scenarios.push(run_easy_nat_scenario())
+    scenarios.push(run_symmetric_nat_scenario())
+    scenarios.push(run_roaming_scenario())
+    scenarios.push(run_capability_scenario())
+
+    let report = DashboardReport {
+        blood_version: "blood 0.0.26",
+        protocol_name: "Vein P2P",
+        proof,
+        scenarios,
+    }
+
+    let json = std.json.encode(report)
+    std.sys.Fs.make_dir_all("dashboard")?
+    std.sys.write_text("dashboard/trace.json", json)?
+
+    let summary = "Vein simulation complete!\n  BFS Proved: $bfs_proved ($bfs_states states, $bfs_edges edges, depth $bfs_depth)\n  Liveness Proved: $liveness_proved\n  Real-Code Conformance Proved: $conform_proved\n  Mutants Caught: $mutants_caught/2\n  Wrote dashboard/trace.json (${json.len()} bytes)\n"
+    let msg = std.bytes.of_str(summary)
+    std.sys.Stdio.write_out(msg.view_of())?
+}

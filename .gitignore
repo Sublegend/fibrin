@@ -1,0 +1,17 @@
+# Compiled native & WASM binaries
+docker_lab/fibrin-drop
+docker_lab/fibrin-drop-generic
+docker_lab/fibrin-node
+docker_lab/fibrin-shield
+docker_lab/ld-linux-x86-64.so.2
+docker_lab/libc.so.6
+*.wasm
+*.o
+*.a
+*.exe
+
+# Local scratch / test artifacts
+*.bin
+*.log
+.DS_Store
+Thumbs.db

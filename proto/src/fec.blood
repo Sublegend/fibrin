@@ -1,0 +1,169 @@
+namespace proto.fec
+
+/// Galois Field GF(2^8) multiplication with standard Reed-Solomon polynomial 0x11D
+/// (x^8 + x^4 + x^3 + x^2 + 1). Pure, branch-light, zero-allocation.
+@inline(always)
+@overflow(wrap)
+pub fn gf_mul(a_in: u8, b_in: u8) -> u8 {
+    let a = a_in
+    let b = b_in
+    let p: u8 = 0u8
+    for _ in 0u64..8u64 {
+        if (b & 1u8) != 0u8 {
+            p = p ^ a
+        }
+        let hi = a & 128u8
+        a = a << 1u8
+        if hi != 0u8 {
+            a = a ^ 29u8 // 0x1D (low 8 bits of 0x11D)
+        }
+        b = b >> 1u8
+    }
+    p
+}
+
+/// Multiplicative inverse in GF(2^8) via Fermat's Little Theorem: a^254 = a^-1.
+@overflow(wrap)
+pub fn gf_inv(a: u8) -> u8 {
+    if a == 0u8 { return 0u8 }
+    let res: u8 = 1u8
+    let base = a
+    let exp: u8 = 254u8
+    for _ in 0u64..8u64 {
+        if (exp & 1u8) != 0u8 {
+            res = gf_mul(res, base)
+        }
+        base = gf_mul(base, base)
+        exp = exp >> 1u8
+    }
+    res
+}
+
+/// Vandermonde generator coefficients for Parity 1 across the 4 data shards:
+/// c_0 = 1, c_1 = 2, c_2 = 4, c_3 = 8 (distinct non-zero elements in GF(2^8)).
+@inline(always)
+pub fn gf_coeff(idx: u64) -> u8 {
+    match idx {
+        0u64 => 1u8,
+        1u64 => 2u8,
+        2u64 => 4u8,
+        _ => 8u8,
+    }
+}
+
+/// Systematic (K=4 data, P=2 parity, N=6 total) GF(256) Reed-Solomon FEC block
+/// over fixed 32-byte shards. Recovers ANY 1 or 2 lost shards out of 6!
+@derive(Eq)
+pub struct FecBlock {
+    pub shards: [[u8; 32]; 6],
+    pub present: [bool; 6],
+}
+
+pub fn FecBlock.empty() -> FecBlock {
+    FecBlock {
+        shards: [[0u8; 32]; 6],
+        present: [false; 6],
+    }
+}
+
+/// Encode 4 data shards (`shards[0..4]`) into 2 GF(256) parity shards (`shards[4]`, `shards[5]`):
+///   P0 = D0 ^ D1 ^ D2 ^ D3
+///   P1 = 1*D0 ^ 2*D1 ^ 4*D2 ^ 8*D3
+pub fn FecBlock.encode_parity(mut blk: FecBlock) {
+    for b in 0u64..32u64 {
+        let d0 = blk.shards[0u64][b]
+        let d1 = blk.shards[1u64][b]
+        let d2 = blk.shards[2u64][b]
+        let d3 = blk.shards[3u64][b]
+        blk.shards[4u64][b] = d0 ^ d1 ^ d2 ^ d3
+        blk.shards[5u64][b] = gf_mul(1u8, d0) ^ gf_mul(2u8, d1) ^ gf_mul(4u8, d2) ^ gf_mul(8u8, d3)
+    }
+    blk.present[0u64] = true
+    blk.present[1u64] = true
+    blk.present[2u64] = true
+    blk.present[3u64] = true
+    blk.present[4u64] = true
+    blk.present[5u64] = true
+}
+
+/// Recover missing data shards (`0..4`) from whatever subset of the 6 shards arrived.
+/// Returns `true` if all 4 data shards are now intact, `false` if >=3 shards were lost.
+pub fn FecBlock.recover(mut blk: FecBlock) -> bool {
+    let miss_count: u64 = 0u64
+    let m0: u64 = 99u64
+    let m1: u64 = 99u64
+    for i in 0u64..4u64 {
+        if !blk.present[i] {
+            if miss_count == 0u64 { m0 = i } else if miss_count == 1u64 { m1 = i }
+            miss_count = miss_count + 1u64
+        }
+    }
+
+    // Case 0: All 4 data shards arrived intact!
+    if miss_count == 0u64 {
+        return true
+    }
+
+    // Case 1: Exactly 1 data shard (`m0`) is missing!
+    if miss_count == 1u64 {
+        if blk.present[4u64] {
+            // Fast XOR recovery from P0: D_m0 = P0 ^ XOR(other data shards)
+            for b in 0u64..32u64 {
+                let acc = blk.shards[4u64][b]
+                for j in 0u64..4u64 {
+                    if j != m0 { acc = acc ^ blk.shards[j][b] }
+                }
+                blk.shards[m0][b] = acc
+            }
+            blk.present[m0] = true
+            return true
+        }
+        if blk.present[5u64] {
+            // GF(256) recovery from P1 alone: D_m0 = (P1 ^ sum(c_j * D_j)) / c_m0
+            let inv_c = gf_inv(gf_coeff(m0))
+            for b in 0u64..32u64 {
+                let acc = blk.shards[5u64][b]
+                for j in 0u64..4u64 {
+                    if j != m0 { acc = acc ^ gf_mul(gf_coeff(j), blk.shards[j][b]) }
+                }
+                blk.shards[m0][b] = gf_mul(acc, inv_c)
+            }
+            blk.present[m0] = true
+            return true
+        }
+        return false
+    }
+
+    // Case 2: Exactly 2 data shards (`m0`, `m1`) are missing -> need BOTH P0 and P1!
+    // Solve the 2x2 linear system over GF(2^8):
+    //   D_m0 ^ D_m1             = S0   (where S0 = P0 ^ sum_{known} D_j)
+    //   c0*D_m0 ^ c1*D_m1       = S1   (where S1 = P1 ^ sum_{known} c_j * D_j)
+    // Multiply eq1 by c0 and XOR with eq2:
+    //   (c0 ^ c1) * D_m1 = c0*S0 ^ S1   ==>  D_m1 = (c0*S0 ^ S1) * inv(c0 ^ c1)
+    //   D_m0 = S0 ^ D_m1
+    if miss_count == 2u64 && blk.present[4u64] && blk.present[5u64] {
+        let c0 = gf_coeff(m0)
+        let c1 = gf_coeff(m1)
+        let inv_diff = gf_inv(c0 ^ c1)
+        for b in 0u64..32u64 {
+            let s0 = blk.shards[4u64][b]
+            let s1 = blk.shards[5u64][b]
+            for j in 0u64..4u64 {
+                if j != m0 && j != m1 {
+                    let dj = blk.shards[j][b]
+                    s0 = s0 ^ dj
+                    s1 = s1 ^ gf_mul(gf_coeff(j), dj)
+                }
+            }
+            let dm1 = gf_mul(gf_mul(c0, s0) ^ s1, inv_diff)
+            let dm0 = s0 ^ dm1
+            blk.shards[m0][b] = dm0
+            blk.shards[m1][b] = dm1
+        }
+        blk.present[m0] = true
+        blk.present[m1] = true
+        return true
+    }
+
+    false
+}

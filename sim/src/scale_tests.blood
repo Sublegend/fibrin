@@ -1,0 +1,73 @@
+namespace sim
+
+@derive(Copy, Eq, Hash, Show)
+pub struct BigState {
+    pub a: u8,
+    pub b: u8,
+    pub c: u8,
+    pub d: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BigAct { IncA, IncB, IncC, IncD }
+
+@derive(Copy)
+pub struct BigModel { pub max: u8 }
+
+impl verify.Named<BigAct> for BigModel {
+    fn action_name(_m: BigModel, a: BigAct) -> str {
+        match a { BigAct.IncA => "a", BigAct.IncB => "b", BigAct.IncC => "c", BigAct.IncD => "d" }
+    }
+}
+
+impl verify.Model<BigState, BigAct> for BigModel {
+    fn init(_m: BigModel, mut out: Vec<BigState>) {
+        out.push(BigState { a: 0u8, b: 0u8, c: 0u8, d: 0u8 })
+    }
+    fn actions(m: BigModel, s: BigState, mut out: Vec<BigAct>) {
+        if s.a < m.max { out.push(BigAct.IncA) }
+        if s.b < m.max { out.push(BigAct.IncB) }
+        if s.c < m.max { out.push(BigAct.IncC) }
+        if s.d < m.max { out.push(BigAct.IncD) }
+    }
+    fn step(m: BigModel, s: BigState, a: BigAct) -> Option<BigState> {
+        match a {
+            BigAct.IncA => if s.a < m.max { .Some(BigState { a: s.a + 1u8, ..s }) } else { .None },
+            BigAct.IncB => if s.b < m.max { .Some(BigState { b: s.b + 1u8, ..s }) } else { .None },
+            BigAct.IncC => if s.c < m.max { .Some(BigState { c: s.c + 1u8, ..s }) } else { .None },
+            BigAct.IncD => if s.d < m.max { .Some(BigState { d: s.d + 1u8, ..s }) } else { .None },
+        }
+    }
+}
+
+test "limit5: find pkg/verify default MaxStates ceiling (10^4 vs 20^4 states)" {
+    let t0 = std.perf.now_ns()
+    let r1 = verify.spec<BigModel, BigState, BigAct>(BigModel { max: 9u8 })
+        .try_explore(.{ name: "10k_states", deadlock: false })
+    let dt1_ms = (std.perf.now_ns() - t0) / 1000000u64
+
+    let t1 = std.perf.now_ns()
+    let r2 = verify.spec<BigModel, BigState, BigAct>(BigModel { max: 31u8 })
+        .try_explore(.{ name: "1m_states", deadlock: false })
+    let dt2_ms = (std.perf.now_ns() - t1) / 1000000u64
+
+    let s1: u64 = 0u64
+    let e1: u64 = 0u64
+    if r1.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        s1 = states
+        e1 = edges
+    }
+    let s2_bounded = r2.verdict is verify.Proof.Bounded { .. }
+    let s2_states: u64 = match r2.verdict {
+        verify.Proof.Bounded { states, .. } => states,
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states,
+        _ => 0u64,
+    }
+    dbg(s1)
+    dbg(e1)
+    dbg(dt1_ms)
+    dbg(s2_bounded)
+    dbg(s2_states)
+    dbg(dt2_ms)
+    assert s1 == 10000u64
+}

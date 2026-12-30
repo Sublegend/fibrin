@@ -1,0 +1,95 @@
+namespace wasm_mod
+
+@export("vein_wasm_bench")
+pub fn vein_wasm_bench(iterations: u64) -> u64 {
+    proto.hot_workload_fast(iterations)
+}
+
+/// Seal a 128-byte plaintext (4 x 32B shards) into 6 x 56-byte AES-256-GCM encrypted
+/// GF(256) Reed-Solomon UDP frames (`out_frames` must be 336 bytes).
+/// Uses Blood's pure `crypto.Unaudited` AES-256-GCM + linear `Key.wipe`!
+@export("vein_shield_seal")
+pub fn vein_shield_seal(key_bytes: [u8], plain128: [u8], mut out_frames: [u8]) -> u32 {
+    if key_bytes.len() != 32u64 || plain128.len() != 128u64 || out_frames.len() < 336u64 {
+        return 0u32
+    }
+    provide { crypto.Unaudited } {
+        let rk = try crypto.aes_gcm.Key.from_bytes(key_bytes)
+        let .Ok(key) = rk else { return 0u32 }
+        defer crypto.aes_gcm.Key.wipe(move key)
+
+        let blk = proto.fec.FecBlock.empty()
+        for s in 0u64..4u64 {
+            for b in 0u64..32u64 {
+                blk.shards[s][b] = plain128[s * 32u64 + b]
+            }
+        }
+        blk.encode_parity()
+
+        for s in 0u64..6u64 {
+            let rf = try proto.shield.seal_shard(key, 1u32, 1u32, s.to_u8(), blk.shards[s][0u64..32u64])
+            let .Ok(frame) = rf else { return 0u32 }
+            for b in 0u64..56u64 {
+                out_frames[s * 56u64 + b] = frame[b]
+            }
+        }
+        1u32
+    }
+}
+
+/// Authenticate & decrypt the arriving subset (`present_mask` bits 0..5) of 6 x 56-byte
+/// AES-256-GCM UDP frames, reject tampered frames, reconstruct up to 2 lost/tampered
+/// shards via GF(256) Reed-Solomon, and write recovered 128-byte plaintext to `out_plain`.
+/// Returns packed u32: (rebuilt_count << 16) | (tamper_caught << 8) | (ok ? 1 : 0).
+@export("vein_shield_open")
+pub fn vein_shield_open(key_bytes: [u8], frames336: [u8], present_mask: u32, mut out_plain: [u8]) -> u32 {
+    if key_bytes.len() != 32u64 || frames336.len() < 336u64 || out_plain.len() < 128u64 {
+        return 0u32
+    }
+    provide { crypto.Unaudited } {
+        let rk = try crypto.aes_gcm.Key.from_bytes(key_bytes)
+        let .Ok(key) = rk else { return 0u32 }
+        defer crypto.aes_gcm.Key.wipe(move key)
+
+        let blk = proto.fec.FecBlock.empty()
+        let tamper_caught: u32 = 0u32
+
+        for s in 0u64..6u64 {
+            let bit = 1u32 << s.to_u32()
+            if (present_mask & bit) == 0u32 { continue }
+            let off = s * 56u64
+            let ro = try proto.shield.open_shard(key, 1u32, frames336[off..(off + 56u64)])
+            match ro {
+                .Ok(opened) => {
+                    let idx = opened.shard_idx.to_u64()
+                    if idx < 6u64 {
+                        for b in 0u64..32u64 {
+                            blk.shards[idx][b] = opened.data[b]
+                        }
+                        blk.present[idx] = true
+                    }
+                },
+                .Err(_) => {
+                    tamper_caught = tamper_caught + 1u32
+                },
+            }
+        }
+
+        let missing_before: u32 = 0u32
+        for s in 0u64..4u64 {
+            if !blk.present[s] { missing_before = missing_before + 1u32 }
+        }
+
+        let ok = blk.recover()
+        if ok {
+            for s in 0u64..4u64 {
+                for b in 0u64..32u64 {
+                    out_plain[s * 32u64 + b] = blk.shards[s][b]
+                }
+            }
+            (missing_before << 16u32) | (tamper_caught << 8u32) | 1u32
+        } else {
+            (missing_before << 16u32) | (tamper_caught << 8u32)
+        }
+    }
+}

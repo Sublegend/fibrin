@@ -1,0 +1,9 @@
+Package {
+    name: "wasm_mod"
+    caps: []
+    ffi: Ffi { symbols: ["vein_wasm_bench", "vein_shield_seal", "vein_shield_open"] }
+    deps: [
+        Dep { name: "proto", caps: [] }
+        Dep { name: "crypto", source: .Blood, caps: [] }
+    ]
+}

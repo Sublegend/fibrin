@@ -1,0 +1,140 @@
+namespace proto.shield
+
+/// Derive a `linear` AES-256-GCM session key from a passphrase, domain tag, and
+/// per-session CSPRNG salt via PBKDF2-SHA256. Every transfer uses a fresh random
+/// salt so repeating a passphrase never repeats a key or nonce.
+pub fn derive_session_key(
+    phrase: str,
+    domain: str,
+    session_salt: [u8],
+    iters: u32,
+) -> crypto.aes_gcm.Key needs { crypto.Crypto } fails { crypto.Error } {
+    let p_bytes = std.bytes.of_str(phrase)
+    let d_bytes = std.bytes.of_str(domain)
+    let full_salt = std.bytes.Bytes.with_capacity(d_bytes.len() + session_salt.len())
+    for b in d_bytes.view_of() { full_salt.push_byte(b) }
+    for b in session_salt { full_salt.push_byte(b) }
+    let raw_key = crypto.pbkdf2.sha256(p_bytes.view_of(), full_salt.view_of(), iters, 32u64)?
+    crypto.aes_gcm.Key.from_bytes(raw_key.view_of())?
+}
+
+/// Build a unique 96-bit AES-GCM nonce bound to `(session_salt[0..6], block_id, shard_idx, direction)`.
+/// Combined with per-session key derivation, guarantees zero key+nonce reuse across
+/// transfers and across bidirectional flows.
+pub fn make_session_nonce(
+    session_salt: [u8],
+    block_id: u32,
+    shard_idx: u8,
+    direction: u8,
+) -> crypto.aes_gcm.Nonce requires session_salt.len() >= 8u64 {
+    let n = [0u8; 12]
+    n[0u64] = session_salt[0u64]
+    n[1u64] = session_salt[1u64]
+    n[2u64] = session_salt[2u64]
+    n[3u64] = session_salt[3u64]
+    n[4u64] = ((block_id >> 24u32) & 255u32).to_u8()
+    n[5u64] = ((block_id >> 16u32) & 255u32).to_u8()
+    n[6u64] = ((block_id >> 8u32) & 255u32).to_u8()
+    n[7u64] = (block_id & 255u32).to_u8()
+    n[8u64] = shard_idx
+    n[9u64] = direction
+    n[10u64] = session_salt[4u64]
+    n[11u64] = session_salt[5u64]
+    crypto.aes_gcm.Nonce.new(n)
+}
+
+/// Derive a `linear` AES-256-GCM session key from a human-readable pairing phrase
+/// (e.g. "7-cobalt-tiger") and session salt via PBKDF2-SHA256.
+/// Because `crypto.aes_gcm.Key` is `linear`, Blood's compiler FORCES callers to
+/// explicitly `wipe(move key)` on every exit and error path!
+pub fn derive_pairing_key(phrase: str, salt: str, iters: u32) -> crypto.aes_gcm.Key needs { crypto.Crypto } fails { crypto.Error } {
+    let p_bytes = std.bytes.of_str(phrase)
+    let s_bytes = std.bytes.of_str(salt)
+    let raw_key = crypto.pbkdf2.sha256(p_bytes.view_of(), s_bytes.view_of(), iters, 32u64)?
+    crypto.aes_gcm.Key.from_bytes(raw_key.view_of())?
+}
+
+/// Build a deterministic 96-bit AES-GCM nonce from `(session_epoch, block_id, shard_idx)`.
+pub fn make_nonce(epoch: u32, block_id: u32, shard_idx: u8) -> crypto.aes_gcm.Nonce {
+    let n = [0u8; 12]
+    n[0u64] = ((epoch >> 24u32) & 255u32).to_u8()
+    n[1u64] = ((epoch >> 16u32) & 255u32).to_u8()
+    n[2u64] = ((epoch >> 8u32) & 255u32).to_u8()
+    n[3u64] = (epoch & 255u32).to_u8()
+    n[4u64] = ((block_id >> 24u32) & 255u32).to_u8()
+    n[5u64] = ((block_id >> 16u32) & 255u32).to_u8()
+    n[6u64] = ((block_id >> 8u32) & 255u32).to_u8()
+    n[7u64] = (block_id & 255u32).to_u8()
+    n[8u64] = shard_idx
+    n[9u64] = 86u8 // 'V'
+    n[10u64] = 83u8 // 'S' (Vein Shield)
+    n[11u64] = 1u8
+    crypto.aes_gcm.Nonce.new(n)
+}
+
+/// Encrypted Vein Shield UDP frame layout (56 bytes total):
+///   [0..2]  magic "VS" (0x56, 0x53)
+///   [2]     shard_idx (0..3 = data, 4..5 = GF(256) parity)
+///   [3]     flags (bit 0 = is_parity)
+///   [4..8]  block_id (big-endian u32)
+///   [8..40] AES-256-GCM ciphertext of 32-byte shard
+///   [40..56] AES-256-GCM 128-bit authentication tag (covers header [0..8] as AAD!)
+pub fn seal_shard(
+    key: crypto.aes_gcm.Key,
+    epoch: u32,
+    block_id: u32,
+    shard_idx: u8,
+    plain_shard: [u8],
+) -> Vec<u8> needs { crypto.Crypto } fails { crypto.Error } {
+    let hdr = [0u8; 8]
+    hdr[0u64] = 86u8 // 'V'
+    hdr[1u64] = 83u8 // 'S'
+    hdr[2u64] = shard_idx
+    hdr[3u64] = if shard_idx >= 4u8 { 1u8 } else { 0u8 }
+    hdr[4u64] = ((block_id >> 24u32) & 255u32).to_u8()
+    hdr[5u64] = ((block_id >> 16u32) & 255u32).to_u8()
+    hdr[6u64] = ((block_id >> 8u32) & 255u32).to_u8()
+    hdr[7u64] = (block_id & 255u32).to_u8()
+
+    let nonce = make_nonce(epoch, block_id, shard_idx)
+    let sealed = crypto.aes_gcm.Key.seal(key, nonce, hdr[0u64..8u64], plain_shard)?
+
+    let frame = Vec.with_capacity<u8>(56u64)
+    for b in hdr { frame.push(b) }
+    for b in sealed { frame.push(b) }
+    frame
+}
+
+@derive(Copy, Eq)
+pub struct OpenedShard {
+    pub block_id: u32,
+    pub shard_idx: u8,
+    pub data: [u8; 32],
+}
+
+/// Authenticate & decrypt a 56-byte Vein Shield UDP frame.
+/// Fails with `crypto.Error` if ANY bit of header, ciphertext, or tag was tampered!
+pub fn open_shard(
+    key: crypto.aes_gcm.Key,
+    epoch: u32,
+    frame: [u8],
+) -> OpenedShard needs { crypto.Crypto } fails { crypto.Error } {
+    if frame.len() != 56u64 || frame[0u64] != 86u8 || frame[1u64] != 83u8 {
+        fail crypto.Error.AuthFailed
+    }
+    let shard_idx = frame[2u64]
+    let block_id: u32 = (frame[4u64].to_u32() << 24u32)
+        | (frame[5u64].to_u32() << 16u32)
+        | (frame[6u64].to_u32() << 8u32)
+        | frame[7u64].to_u32()
+    let nonce = make_nonce(epoch, block_id, shard_idx)
+    let plain = crypto.aes_gcm.Key.open(key, nonce, frame[0u64..8u64], frame[8u64..56u64])?
+    if plain.len() != 32u64 {
+        fail crypto.Error.AuthFailed
+    }
+    let data = [0u8; 32]
+    for i in 0u64..32u64 {
+        data[i] = plain[i]
+    }
+    OpenedShard { block_id, shard_idx, data }
+}

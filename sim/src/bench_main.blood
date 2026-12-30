@@ -1,0 +1,9 @@
+namespace sim.bench
+
+/// Deterministic stdout-identical 1,000,000-roundtrip benchmark entry for
+/// head-to-head comparison against C (clang -O3), Blood Wasm, Node.js, and Python 3.
+pub fn main() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let acc = proto.hot_workload(1000000u64)
+    let msg = std.bytes.of_str("vein-bench: iters=1000000 checksum=$acc\n")
+    std.sys.Stdio.write_out(msg.view_of())?
+}

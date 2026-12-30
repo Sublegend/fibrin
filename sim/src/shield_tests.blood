@@ -1,0 +1,155 @@
+namespace sim
+
+test "stage5: GF(256) Reed-Solomon 4+2 recovers ANY 1 or 2 dropped shards (500 property trials)" {
+    verify.property(seed: 2026u64, trials: 500u64) { mut t =>
+        let orig = proto.fec.FecBlock.empty()
+        for s in 0u64..4u64 {
+            for b in 0u64..32u64 {
+                orig.shards[s][b] = t.draw<u8>()
+            }
+        }
+        orig.encode_parity()
+
+        // Pick 2 distinct shard indices out of 6 to DROP!
+        let drop_a = t.pick(6u64)
+        let drop_b = t.pick(6u64)
+
+        let rx = proto.fec.FecBlock.empty()
+        for s in 0u64..6u64 {
+            if s != drop_a && s != drop_b {
+                for b in 0u64..32u64 {
+                    rx.shards[s][b] = orig.shards[s][b]
+                }
+                rx.present[s] = true
+            }
+        }
+
+        let ok = rx.recover()
+        if !ok { return false }
+
+        // Verify all 128 original data bytes match bit-for-bit!
+        for s in 0u64..4u64 {
+            for b in 0u64..32u64 {
+                if rx.shards[s][b] != orig.shards[s][b] {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}
+
+test "stage5: AES-256-GCM pairing + tamper rejection + FEC recovery from 1 drop + 1 tampered packet" {
+    provide { crypto.Unaudited } {
+        let key_a = proto.shield.derive_pairing_key("7-cobalt-tiger", "vein-session-v1", 200u32)?
+        defer crypto.aes_gcm.Key.wipe(move key_a)
+        let key_b = proto.shield.derive_pairing_key("7-cobalt-tiger", "vein-session-v1", 200u32)?
+        defer crypto.aes_gcm.Key.wipe(move key_b)
+        let key_evil = proto.shield.derive_pairing_key("7-cobalt-lion", "vein-session-v1", 200u32)?
+        defer crypto.aes_gcm.Key.wipe(move key_evil)
+
+        // Build 4 data shards with known pattern + 2 GF(256) parity shards
+        let orig = proto.fec.FecBlock.empty()
+        for s in 0u64..4u64 {
+            for b in 0u64..32u64 {
+                orig.shards[s][b] = ((s * 53u64 + b * 7u64 + 19u64) & 255u64).to_u8()
+            }
+        }
+        orig.encode_parity()
+
+        // Seal all 6 shards with AES-256-GCM
+        let frames = Vec.with_capacity<Vec<u8>>(6u64)
+        for s in 0u64..6u64 {
+            let f = proto.shield.seal_shard(key_a, 1u32, 42u32, s.to_u8(), orig.shards[s][0u64..32u64])?
+            assert f.len() == 56u64
+            frames.push(move f)
+        }
+
+        // Wrong passphrase MUST fail AuthFailed
+        let wrong = try proto.shield.open_shard(key_evil, 1u32, frames[0u64].view_of())
+        assert wrong.is_err()
+
+        // Simulate chaos: DROP shard #1 completely, AND TAMPER 1 bit in shard #3!
+        frames[3u64][20u64] = frames[3u64][20u64] ^ 1u8
+
+        let rx = proto.fec.FecBlock.empty()
+        let tamper_caught: u64 = 0u64
+        for s in 0u64..6u64 {
+            if s == 1u64 { continue } // dropped!
+            match try proto.shield.open_shard(key_b, 1u32, frames[s].view_of()) {
+                .Ok(opened) => {
+                    for b in 0u64..32u64 {
+                        rx.shards[opened.shard_idx.to_u64()][b] = opened.data[b]
+                    }
+                    rx.present[opened.shard_idx.to_u64()] = true
+                },
+                .Err(_) => {
+                    tamper_caught = tamper_caught + 1u64
+                },
+            }
+        }
+
+        // AES-256-GCM caught the tampered shard #3, leaving 4 good shards (0, 2, 4, 5)!
+        assert tamper_caught == 1u64
+        assert !rx.present[1u64]
+        assert !rx.present[3u64]
+
+        // GF(256) Reed-Solomon reconstructs BOTH missing shards #1 and #3 bit-for-bit!
+        assert rx.recover()
+        for s in 0u64..4u64 {
+            for b in 0u64..32u64 {
+                assert rx.shards[s][b] == orig.shards[s][b]
+            }
+        }
+    }
+}
+
+test "stage5: FileDrop per-session CSPRNG salt prevents AES-GCM key/nonce reuse and blocks cross-session/direction replay" {
+    provide { crypto.Unaudited } {
+        let salt_a = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8]
+        let salt_b = [99u8, 88u8, 77u8, 66u8, 55u8, 44u8, 33u8, 22u8]
+
+        // Same passphrase, two distinct per-session salts -> distinct session keys & nonces
+        let key_a = proto.shield.derive_session_key("7-cobalt-tiger", "fibrin-drop-v1:", salt_a[0u64..8u64], 200u32)?
+        defer crypto.aes_gcm.Key.wipe(move key_a)
+        let key_b = proto.shield.derive_session_key("7-cobalt-tiger", "fibrin-drop-v1:", salt_b[0u64..8u64], 200u32)?
+        defer crypto.aes_gcm.Key.wipe(move key_b)
+
+        let plain = [42u8; 1024]
+        let fa = proto.filedrop.seal_file_shard(key_a, salt_a[0u64..8u64], 0u8, 0u32, 0u8, 4096u32, plain[0u64..1024u64])?
+        let fb = proto.filedrop.seal_file_shard(key_b, salt_b[0u64..8u64], 0u8, 0u32, 0u8, 4096u32, plain[0u64..1024u64])?
+        assert fa.len() == proto.filedrop.WIRE_FRAME_BYTES
+        assert fb.len() == proto.filedrop.WIRE_FRAME_BYTES
+
+        // Ciphertext bytes MUST differ even for identical passphrase, block_id, shard_idx, and plaintext!
+        let differs = false
+        for i in 20u64..1044u64 {
+            if fa[i] != fb[i] { differs = true }
+        }
+        assert differs
+
+        // Receiver peeks salt from first frame cleanly
+        let peeked = [0u8; 8]
+        assert proto.filedrop.peek_session_salt(fa.view_of(), mut peeked[0u64..8u64])
+        for i in 0u64..8u64 { assert peeked[i] == salt_a[i] }
+
+        // Valid decrypt with matching session key, salt, and direction succeeds
+        let out = [0u8; 1024]
+        let hdr = proto.filedrop.open_file_shard(key_a, salt_a[0u64..8u64], 0u8, fa.view_of(), mut out[0u64..1024u64])?
+        assert hdr.block_id == 0u32 && hdr.shard_idx == 0u8 && hdr.total_bytes == 4096u32
+        assert out[0u64] == 42u8 && out[1023u64] == 42u8
+
+        // Cross-session replay MUST fail
+        let cross = try proto.filedrop.open_file_shard(key_b, salt_b[0u64..8u64], 0u8, fa.view_of(), mut out[0u64..1024u64])
+        assert cross.is_err()
+
+        // Wrong direction MUST fail
+        let wrong_dir = try proto.filedrop.open_file_shard(key_a, salt_a[0u64..8u64], 1u8, fa.view_of(), mut out[0u64..1024u64])
+        assert wrong_dir.is_err()
+
+        // 1-bit header tamper MUST fail AAD auth
+        fa[15u64] = fa[15u64] ^ 1u8
+        let tampered = try proto.filedrop.open_file_shard(key_a, salt_a[0u64..8u64], 0u8, fa.view_of(), mut out[0u64..1024u64])
+        assert tampered.is_err()
+    }
+}

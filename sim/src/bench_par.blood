@@ -1,0 +1,25 @@
+namespace sim.bench_par
+
+/// 32-core parallel Vein benchmark: 32 independent peer pairs x 1,000,000 round-trips
+/// = 32,000,000 full 2-way round-trips = 64,000,000 wire frames!
+pub fn main() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let width = std.tasks.Tasks.width()
+        let lanes = Vec.with_capacity<u64>(32u64)
+        for i in 0u64..32u64 {
+            lanes.push(1000000u64)
+        }
+        let t0 = std.perf.now_ns()
+        let results = std.tasks.par_map(lanes, { n => proto.hot_workload_fast(n) })
+        let dt_ns = std.perf.now_ns() - t0
+        let total_checksum: u64 = 0u64
+        for r in results {
+            total_checksum = total_checksum.wrapping_add(r)
+        }
+        let ms = dt_ns / 1000000u64
+        let frames: u64 = 64000000u64
+        let mfps = if dt_ns > 0u64 { (frames * 1000u64) / dt_ns } else { 0u64 }
+        let msg = std.bytes.of_str("vein-par: threads=$width lanes=32 frames=$frames elapsed_ms=$ms throughput=${mfps}M_frames_per_sec checksum=$total_checksum\n")
+        std.sys.Stdio.write_out(msg.view_of())?
+    }
+}
